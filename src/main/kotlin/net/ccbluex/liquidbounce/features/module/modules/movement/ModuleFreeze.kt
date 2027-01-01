@@ -18,38 +18,38 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement
 
-import net.ccbluex.fastutil.mapToArray
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.fastutil.enumSetOf
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
+import net.ccbluex.liquidbounce.event.events.GameRenderTaskQueueEvent
 import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
-import net.ccbluex.liquidbounce.event.events.PlayerTickEvent
-import net.ccbluex.liquidbounce.event.events.QueuePacketEvent
+import net.ccbluex.liquidbounce.event.events.PlayerMovementTickEvent
 import net.ccbluex.liquidbounce.event.events.TransferOrigin
-import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.blink.BlinkManager.Action
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleEasyPearl
-import net.ccbluex.liquidbounce.render.drawLineStrip
-import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.client.PacketQueueManager.Action
+import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.client.Timer
 import net.ccbluex.liquidbounce.utils.client.notification
-import net.ccbluex.liquidbounce.utils.client.sendPacketSilently
-import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayer
-import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayerCache
-import net.ccbluex.liquidbounce.utils.input.InputTracker.isPressedOnAny
+import net.ccbluex.liquidbounce.utils.network.MovePacketType
+import net.ccbluex.liquidbounce.utils.network.UseItemPacketRotation
+import net.ccbluex.liquidbounce.utils.network.sendPacketSilently
+import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention
-import net.ccbluex.liquidbounce.utils.math.toVec3f
-import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.minecraft.network.protocol.common.ServerboundPongPacket
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
+import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
+import net.minecraft.network.protocol.game.ServerboundSpectatorActionPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket
+import java.util.function.BooleanSupplier
 import kotlin.math.abs
 import kotlin.random.Random
 
@@ -60,120 +60,79 @@ import kotlin.random.Random
  */
 object ModuleFreeze : ClientModule("Freeze", ModuleCategories.MOVEMENT, disableOnQuit = true) {
 
-    private val modes = choices("Mode", Stationary, arrayOf(Queue, Cancel, Stationary))
+    private val modes = choices("Mode", Stationary, arrayOf(Queue, Cancel, Stationary, TickMovement))
         .apply { tagBy(this) }
-    private val disableOnFlag by boolean("DisableOnFlag", true)
+    private val disableOn by multiEnumChoice("DisableOn", enumSetOf(DisableOn.FLAG))
     private val notification by boolean("Notification", false)
-    private val balance by boolean("BalanceWarp", false)
 
-    // todo: use global balance system
-    private var missedOutTick = 0
-    private var warpInProgress = false
+    private enum class DisableOn(
+        override val tag: String,
+        val trigger: BooleanSupplier?,
+    ) : Tagged {
+        FLAG("Flag", null),
+        ON_GROUND("OnGround", { player.onGround() }),
+        ON_MOVEMENT_INPUT("OnMovementInput", { player.input.keyPresses.anyHorizontal }),
+        IN_LIQUID("InLiquid", { player.isInLiquid }),
+        VOID("Void", { player.y <= player.level().minY }),
+        ON_USE_ITEM("OnUseItem", { player.isUsingItem }),
+    }
+
+    private fun notifyAndDisable(reason: DisableOn) {
+        if (notification) {
+            notification(
+                this.name,
+                message("disabled", reason.tag),
+                NotificationEvent.Severity.INFO
+            )
+        }
+        enabled = false
+    }
 
     override fun onEnabled() {
-        missedOutTick = 0
-        super.onEnabled()
+        holdTicks()
     }
 
-    override fun onDisabled() {
-        if (balance) {
-            warpInProgress = true
-            while (missedOutTick > 0) {
-                // todo: does not run module tick if running at game tick layer
-                player.tick()
-                missedOutTick--
-            }
-            warpInProgress = false
-        }
-
-        missedOutTick = 0
-        super.onDisabled()
-    }
-
-    /**
-     * Acts as timer = 0 replacement
-     */
+    // Runs every frame, since no game tick runs while frozen
     @Suppress("unused")
-    private val moveHandler = handler<PlayerTickEvent> { event ->
-        if (warpInProgress) return@handler
-
-        event.cancelEvent()
-        missedOutTick++
-    }
-
-    @Suppress("unused", "MagicNumber")
-    val renderHandler = handler<WorldRenderEvent> { event ->
-        if (!balance || missedOutTick < 0 || warpInProgress) {
-            return@handler
+    private val frameHandler = handler<GameRenderTaskQueueEvent> {
+        for (reason in disableOn) {
+            if (reason.trigger?.asBoolean ?: continue) {
+                notifyAndDisable(reason)
+            }
         }
 
-        // Create a simulated player from the client player, as we cannot use the player simulation cache
-        // since we are going to modify the player's yaw and pitch
-        val directionalInput = DirectionalInput(
-            mc.options.keyUp.isPressedOnAny,
-            mc.options.keyDown.isPressedOnAny,
-            mc.options.keyLeft.isPressedOnAny,
-            mc.options.keyRight.isPressedOnAny
-        )
+        holdTicks()
+    }
 
-        val simulatedPlayer = SimulatedPlayer.fromClientPlayer(
-            SimulatedPlayer.SimulatedPlayerInput.fromClientPlayer(
-                directionalInput,
-                mc.options.keyJump.isPressedOnAny,
-                mc.options.keySprint.isPressedOnAny || player.isSprinting,
-                mc.options.keyShift.isPressedOnAny
-            )
-        )
-
-        // Alter the simulated player's yaw and pitch to match the camera
-        simulatedPlayer.yaw = event.camera.yRot()
-        simulatedPlayer.pitch = event.camera.xRot()
-
-        // Create a cache for the simulated player
-        val simulatedPlayerCache = SimulatedPlayerCache(simulatedPlayer)
-        val cachedPositions = simulatedPlayerCache
-            .getSnapshotsBetween(0 until this.missedOutTick)
-
-        renderEnvironmentForWorld(event.matrixStack) {
-            drawLineStrip(
-                argb = Color4b(0x00, 0x80, 0xFF, 0xFF).toARGB(),
-                positions = cachedPositions.mapToArray { relativeToCamera(it.pos).toVec3f() },
-            )
+    // Acts as timer = 0 replacement
+    private fun holdTicks() {
+        if (modes.activeMode !== TickMovement) {
+            Timer.hold(this, Int.MAX_VALUE)
         }
     }
 
     @Suppress("unused")
     private val packetHandler = handler<PacketEvent> { event ->
-        if (event.packet is ClientboundPlayerPositionPacket) {
-            missedOutTick = 0
-            if (disableOnFlag) {
-                if (notification) {
-                    notification(
-                        this.name,
-                        message("disabledOnFlag"),
-                        NotificationEvent.Severity.INFO
-                    )
-                }
-                enabled = false
-            }
+        if (event.packet is ClientboundPlayerPositionPacket && DisableOn.FLAG in disableOn) {
+            notifyAndDisable(DisableOn.FLAG)
         }
     }
 
     /**
      * Queue network communication - acts as network lag
      */
-    object Queue : Choice("Queue") {
+    private object Queue : Mode("Queue") {
 
-        override val parent: ChoiceConfigurable<Choice>
+        override val parent: ModeValueGroup<Mode>
             get() = modes
 
-        private val origin by multiEnumChoice("Origin", TransferOrigin.OUTGOING)
+        private val origins by multiEnumChoice("Origin", TransferOrigin.OUTGOING)
 
         @Suppress("unused")
-        private val fakeLagHandler = handler<QueuePacketEvent>(
+        private val fakeLagHandler = handler<BlinkPacketEvent>(
             priority = EventPriorityConvention.SAFETY_FEATURE
         ) { event ->
-            if (origin.any { origin -> origin == event.origin }) {
+            if (event.origin in origins) {
                 event.action = Action.QUEUE
             }
         }
@@ -183,16 +142,16 @@ object ModuleFreeze : ClientModule("Freeze", ModuleCategories.MOVEMENT, disableO
     /**
      * Cancel network communication
      */
-    object Cancel : Choice("Cancel") {
+    private object Cancel : Mode("Cancel") {
 
-        private val origin by multiEnumChoice("Origin", TransferOrigin.OUTGOING)
+        private val origins by multiEnumChoice("Origin", TransferOrigin.OUTGOING)
 
-        override val parent: ChoiceConfigurable<Choice>
+        override val parent: ModeValueGroup<Mode>
             get() = modes
 
         @Suppress("unused")
         private val packetHandler = handler<PacketEvent> { event ->
-            if (origin.any { origin -> origin == event.origin }) {
+            if (event.origin in origins) {
                 event.cancelEvent()
             }
         }
@@ -202,7 +161,7 @@ object ModuleFreeze : ClientModule("Freeze", ModuleCategories.MOVEMENT, disableO
     /**
      * Stationary freeze - only cancel movement but keeps network communication intact
      */
-    object Stationary : Choice("Stationary") {
+    private object Stationary : Mode("Stationary") {
         /**
          * Bypasses Grim's BadPacketsR and Matrix7 Timer Check
          */
@@ -210,7 +169,7 @@ object ModuleFreeze : ClientModule("Freeze", ModuleCategories.MOVEMENT, disableO
         private val yawOffset = FloatOffsetGenerator()
         private val pitchOffset = FloatOffsetGenerator()
 
-        override val parent: ChoiceConfigurable<Choice>
+        override val parent: ModeValueGroup<Mode>
             get() = modes
 
         /**
@@ -246,15 +205,13 @@ object ModuleFreeze : ClientModule("Freeze", ModuleCategories.MOVEMENT, disableO
                 is ServerboundUseItemPacket -> {
                     event.cancelEvent()
                     sendPacketSilently(
-                        ServerboundMovePlayerPacket.Rot(
-                            ModuleEasyPearl.currentTargetRotation?.yaw ?: (player.yRot + yawOffset),
-                            ModuleEasyPearl.currentTargetRotation?.pitch ?: (player.xRot + pitchOffset),
-                            player.onGround(),
-                            player.horizontalCollision
+                        MovePacketType.LOOK_AND_ON_GROUND.generatePacket(
+                            ModuleEasyPearl.currentTargetRotation
+                                ?: Rotation(player.yRot + yawOffset, player.xRot + pitchOffset)
                         )
                     )
                     sendPacketSilently(
-                        ServerboundUseItemPacket(
+                        UseItemPacketRotation.createExplicit(
                             packet.hand,
                             packet.sequence,
                             yaw + yawOffset,
@@ -263,32 +220,48 @@ object ModuleFreeze : ClientModule("Freeze", ModuleCategories.MOVEMENT, disableO
                     )
                 }
 
-                is ServerboundInteractPacket -> {
+                is ServerboundInteractPacket, is ServerboundAttackPacket, is ServerboundSpectatorActionPacket -> {
                     event.cancelEvent()
-                    sendPacketSilently(
-                        ServerboundMovePlayerPacket.Rot(
-                            yaw + yawOffset,
-                            pitch + pitchOffset,
-                            player.onGround(),
-                            player.horizontalCollision
-                        )
-                    )
+                    val view = Rotation(yaw + yawOffset, pitch + pitchOffset)
+                    sendPacketSilently(MovePacketType.LOOK_AND_ON_GROUND.generatePacket(view))
                     sendPacketSilently(packet)
                 }
 
                 is ServerboundUseItemOnPacket -> {
                     event.cancelEvent()
-                    sendPacketSilently(
-                        ServerboundMovePlayerPacket.Rot(
-                            yaw + yawOffset,
-                            pitch + pitchOffset,
-                            player.onGround(),
-                            player.horizontalCollision
-                        )
-                    )
+                    val view = Rotation(yaw + yawOffset, pitch + pitchOffset)
+                    sendPacketSilently(MovePacketType.LOOK_AND_ON_GROUND.generatePacket(view))
                     sendPacketSilently(packet)
                 }
             }
+        }
+
+    }
+
+    private object TickMovement : Mode("TickMovement") {
+
+        private val interval by intRange("Interval", 20..20, 1..200, "ticks")
+        private var ticksUntilMovement = 0
+
+        override val parent: ModeValueGroup<Mode>
+            get() = modes
+
+        override fun enable() {
+            ticksUntilMovement = interval.random()
+        }
+
+        override fun disable() {
+            ticksUntilMovement = 0
+        }
+
+        @Suppress("unused")
+        private val movementTickHandler = handler<PlayerMovementTickEvent> { event ->
+            if (--ticksUntilMovement <= 0) {
+                ticksUntilMovement = interval.random()
+                return@handler
+            }
+
+            event.cancelEvent()
         }
 
     }

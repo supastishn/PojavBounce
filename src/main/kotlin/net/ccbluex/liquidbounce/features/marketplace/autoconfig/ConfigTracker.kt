@@ -1,0 +1,618 @@
+/*
+ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
+ *
+ * Copyright (c) 2015 - 2026 CCBlueX
+ *
+ * LiquidBounce is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * LiquidBounce is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
+ */
+package net.ccbluex.liquidbounce.features.marketplace.autoconfig
+
+import com.google.gson.JsonObject
+import it.unimi.dsi.fastutil.io.FastByteArrayOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import net.ccbluex.fastutil.mapToIntArray
+import net.ccbluex.liquidbounce.LiquidBounce
+import net.ccbluex.liquidbounce.api.core.ApiConfig.Companion.API_EDITION
+import net.ccbluex.liquidbounce.api.core.HttpClient
+import net.ccbluex.liquidbounce.api.models.auth.OAuthSession
+import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItem
+import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemRevision
+import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemType
+import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemVisibility
+import net.ccbluex.liquidbounce.api.services.marketplace.MarketplaceApi
+import net.ccbluex.liquidbounce.config.ConfigSystem
+import net.ccbluex.liquidbounce.config.autoconfig.AutoConfig
+import net.ccbluex.liquidbounce.config.gson.publicGson
+import net.ccbluex.liquidbounce.config.gson.util.obj
+import net.ccbluex.liquidbounce.config.gson.util.string
+import net.ccbluex.liquidbounce.config.types.Config
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.event.EventListener
+import net.ccbluex.liquidbounce.event.EventManager
+import net.ccbluex.liquidbounce.event.eventListenerScope
+import net.ccbluex.liquidbounce.event.events.RefreshArrayListEvent
+import net.ccbluex.liquidbounce.event.events.ValueChangedEvent
+import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.marketplace.ItemDependencies
+import net.ccbluex.liquidbounce.features.marketplace.MarketplaceManager
+import net.ccbluex.liquidbounce.features.marketplace.UnavailableItem
+import net.ccbluex.liquidbounce.features.marketplace.getDependencies
+import net.ccbluex.liquidbounce.features.marketplace.installDependencies
+import net.ccbluex.liquidbounce.features.marketplace.shouldRestartAfterInstall
+import net.ccbluex.liquidbounce.features.module.ModuleManager
+import net.ccbluex.liquidbounce.features.spoofer.SpooferManager
+import net.ccbluex.liquidbounce.utils.client.OkHttpUtils.toRequestBody
+import net.ccbluex.liquidbounce.utils.io.atomicWrite
+import org.apache.commons.codec.digest.DigestUtils.sha256Hex
+import java.io.File
+import kotlin.io.path.writeBytes
+
+/**
+ * Tracks the marketplace config the client runs: [State.TRACKED] while the settings match what
+ * was loaded, [State.EDITING] once they differ. The settings from before the first load are kept
+ * as a backup until the user restores or detaches.
+ *
+ * A config's config dependencies are applied before it. The settings after them are its base:
+ * an overlay only publishes what differs from it.
+ */
+@Suppress("TooManyFunctions")
+object ConfigTracker : Config("MarketplaceConfig"), EventListener {
+
+    enum class State(override val tag: String) : Tagged {
+        NONE("None"),
+        TRACKED("Tracked"),
+        EDITING("Editing")
+    }
+
+    data class Step(val itemId: Int, val revisionId: Int)
+
+    /**
+     * [unavailable] are the dependencies skipped since they do not load with this game.
+     */
+    data class LoadResult(
+        val installed: List<MarketplaceItem>,
+        val restartRequired: Boolean,
+        val unavailable: List<UnavailableItem>
+    )
+
+    var state by enumChoice("State", State.NONE)
+        private set
+    var itemId by int("ItemId", 0, 0..Int.MAX_VALUE)
+        private set
+    var itemName by text("ItemName", "")
+        private set
+    var itemUid by text("ItemUid", "")
+        private set
+    var itemAuthor by text("ItemAuthor", "")
+        private set
+    var revisionId by int("RevisionId", 0, 0..Int.MAX_VALUE)
+        private set
+
+    /**
+     * The local config that last replaced the settings, until a marketplace config does.
+     */
+    var localName by text("LocalName", "")
+        private set
+
+    private var backupName by text("BackupName", "")
+    private var chainText by text("Chain", "")
+    private var baseText by text("Base", "")
+    private var baselineText by text("Baseline", "")
+
+    val hasBackup get() = backupName.isNotEmpty()
+
+    /**
+     * Config dependencies applied before the tracked config, in order.
+     */
+    val chain: List<Step>
+        get() = chainText.split(',').filter(String::isNotEmpty).map { step ->
+            val (itemId, revisionId) = step.split(':').mapToIntArray(String::toInt)
+            Step(itemId, revisionId)
+        }
+
+    val hasBase get() = baseText.isNotEmpty()
+
+    /**
+     * `author/name` of the tracked config, or its name while the author is unknown.
+     */
+    val address get() = if (itemAuthor.isEmpty()) itemName else "$itemAuthor/$itemName"
+
+    private var detectionJob: Job? = null
+
+    @Volatile
+    private var suppressDetection = false
+
+    private const val DETECTION_DELAY_MS = 500L
+    private const val SPOOFERS = "#spoofers"
+
+    private val backedUpConfigs get() = listOf(ModuleManager.modulesConfig, SpooferManager)
+
+    private fun cacheDir(itemId: Int) = MarketplaceManager.marketplaceRoot.resolve("configs/$itemId")
+
+    private fun cacheFile(itemId: Int, revisionId: Int) = cacheDir(itemId).resolve("$revisionId.json")
+
+    private fun backupFile(name: String) = File(ConfigSystem.backupFolder, "$name.zip")
+
+    @Suppress("unused")
+    private val valueChangeHandler = handler<ValueChangedEvent> {
+        if (state == State.NONE || suppressDetection) {
+            return@handler
+        }
+
+        detectionJob?.cancel()
+        detectionJob = eventListenerScope.launch {
+            delay(DETECTION_DELAY_MS)
+            recheck()
+        }
+    }
+
+    /**
+     * Applies [revisionId] of [item] after its config dependencies and installs its add-on and script
+     * dependencies. A load restricted to [modules] applies that slice of every step and does not track.
+     */
+    suspend fun load(
+        item: MarketplaceItem,
+        revisionId: Int,
+        modules: Collection<ValueGroup> = emptyList()
+    ): LoadResult {
+        val dependencies = getDependencies(item)
+        val (installed, unavailable) = installDependencies(dependencies)
+        val chain = dependencies.configSteps()
+        val configs = readConfigs(chain + Step(item.id, revisionId))
+
+        withContext(Dispatchers.Main) {
+            val base = apply(configs, modules)
+
+            if (modules.isEmpty()) {
+                track(item, revisionId, chain, base)
+            } else {
+                recheck()
+            }
+        }
+
+        return LoadResult(
+            installed,
+            installed.any { it.shouldRestartAfterInstall },
+            unavailable
+        )
+    }
+
+    /**
+     * The modules loading [revisionId] of [item] sets, its config dependencies included.
+     */
+    internal suspend fun getLoadableModuleNames(item: MarketplaceItem, revisionId: Int): List<String> {
+        val steps = getDependencies(item).configSteps() + Step(item.id, revisionId)
+        return steps.flatMap { getModuleNames(it.itemId, it.revisionId) }.distinct()
+    }
+
+    internal suspend fun getModuleNames(itemId: Int, revisionId: Int): List<String> {
+        val config = readConfig(itemId, revisionId)
+        val modules = if (config.string("name") == "modules") config else config.obj("modules")
+        return modules?.get("value")?.asJsonArray?.map { it.asJsonObject["name"].asString }.orEmpty()
+    }
+
+    /**
+     * Applies a config that does not come from the marketplace. It stops tracking but keeps the backup.
+     */
+    suspend fun loadExternal(config: JsonObject, modules: Collection<ValueGroup> = emptyList()) {
+        withContext(Dispatchers.Main) {
+            apply(listOf(config), modules)
+
+            if (modules.isEmpty()) {
+                updateTracking { clearItem() }
+            } else {
+                recheck()
+            }
+        }
+    }
+
+    val trackedItemId get() = itemId.takeIf { state != State.NONE }
+
+    /**
+     * Settings of the local config [name] were applied, only some modules of it when [partial]. A partial load,
+     * or one of a config saved from the tracked one ([origin] is its [trackedItemId]), goes on as edits of the
+     * tracked config. Any other replaces it: tracking stops, the backup stays.
+     *
+     * @return the address of the config no longer tracked, if any
+     */
+    fun loadedLocal(name: String, origin: Int?, partial: Boolean): String? {
+        if (partial || state != State.NONE && origin == itemId) {
+            recheck()
+            return null
+        }
+
+        val untracked = address.takeIf { state != State.NONE }
+        updateTracking {
+            clearItem()
+            localName = name
+        }
+        return untracked
+    }
+
+    /**
+     * Re-applies the tracked revision and its config dependencies, dropping local edits.
+     */
+    suspend fun revert() {
+        check(state != State.NONE) { "No tracked config" }
+
+        val configs = readConfigs(chain + Step(itemId, revisionId))
+        withContext(Dispatchers.Main) {
+            apply(configs, emptyList())
+            updateTracking {
+                baselineText = encodeHashes(snapshot())
+                state = State.TRACKED
+            }
+        }
+    }
+
+    suspend fun restoreBackup() = withContext(Dispatchers.Main) {
+        check(hasBackup) { "No backup to restore" }
+
+        val name = backupName
+        withoutDetection {
+            AutoConfig.withLoading {
+                ConfigSystem.restore(name)
+            }
+        }
+        backupFile(name).delete()
+        reset()
+    }
+
+    /**
+     * Keeps the current settings and stops tracking.
+     */
+    suspend fun detach() = withContext(Dispatchers.Main) {
+        if (hasBackup) {
+            backupFile(backupName).delete()
+        }
+        reset()
+    }
+
+    /**
+     * Publishes the current settings as a new config and tracks it.
+     */
+    suspend fun create(
+        session: OAuthSession,
+        name: String,
+        description: String,
+        details: MarketplaceApi.ItemDetails,
+    ): MarketplaceItem {
+        val (item, revision) = publish(session, name, description, details, null) { }
+
+        withContext(Dispatchers.Main) {
+            track(item, revision.id, emptyList(), null)
+        }
+        return item
+    }
+
+    /**
+     * Publishes the edited settings as a new config that links back to the tracked revision.
+     */
+    suspend fun fork(
+        session: OAuthSession,
+        name: String,
+        description: String,
+        visibility: MarketplaceItemVisibility,
+    ): MarketplaceItem {
+        check(state == State.EDITING) { "Not editing a config" }
+
+        return create(
+            session,
+            name,
+            description,
+            MarketplaceApi.ItemDetails(
+                visibility = visibility,
+                forkedFromItemId = itemId,
+                forkedFromRevisionId = revisionId
+            )
+        )
+    }
+
+    /**
+     * Publishes only what was changed on top of the tracked config, as a new config that depends
+     * on it, and tracks that.
+     */
+    suspend fun overlay(
+        session: OAuthSession,
+        name: String,
+        description: String,
+        visibility: MarketplaceItemVisibility,
+    ): MarketplaceItem {
+        check(state == State.EDITING) { "Not editing a config" }
+
+        val base = decodeHashes(baselineText)
+        val chain = chain + Step(itemId, revisionId)
+        val baseId = itemId
+        val (item, revision) = publish(
+            session,
+            name,
+            description,
+            MarketplaceApi.ItemDetails(visibility = visibility),
+            withContext(Dispatchers.Main) { changedSince(base) }
+        ) { item -> MarketplaceApi.addItemDependency(session, item.id, baseId) }
+
+        withContext(Dispatchers.Main) {
+            track(item, revision.id, chain, base)
+        }
+        return item
+    }
+
+    /**
+     * Uploads the edited settings as the tracked config's newest revision. With config
+     * dependencies, only what differs from them.
+     */
+    suspend fun update(session: OAuthSession, changelog: String?): MarketplaceItemRevision {
+        check(state == State.EDITING) { "Not editing a config" }
+
+        val subset = if (hasBase) {
+            withContext(Dispatchers.Main) { changedSince(decodeHashes(baseText)) }
+        } else {
+            null
+        }
+        val revision = uploadSettings(session, itemId, changelog, subset)
+        withContext(Dispatchers.Main) {
+            updateTracking {
+                revisionId = revision.id
+                baselineText = encodeHashes(snapshot())
+                state = State.TRACKED
+            }
+        }
+        return revision
+    }
+
+    fun renamed(item: MarketplaceItem) {
+        if (state != State.NONE && item.id == itemId && item.name != itemName) {
+            updateTracking { itemName = item.name }
+        }
+    }
+
+    suspend fun delete(session: OAuthSession) {
+        check(state != State.NONE) { "No tracked config" }
+
+        val id = itemId
+        MarketplaceApi.deleteMarketplaceItem(session, id)
+        cacheDir(id).deleteRecursively()
+        detach()
+    }
+
+    /**
+     * Creates the item, runs [link] on it and uploads the settings (only [subset] when given). A
+     * failed step deletes the item again.
+     */
+    private suspend inline fun publish(
+        session: OAuthSession,
+        name: String,
+        description: String,
+        details: MarketplaceApi.ItemDetails,
+        subset: Subset?,
+        link: (MarketplaceItem) -> Unit,
+    ): Pair<MarketplaceItem, MarketplaceItemRevision> {
+        val item = MarketplaceApi.createMarketplaceItem(
+            session,
+            name,
+            MarketplaceItemType.CONFIG,
+            API_EDITION,
+            description,
+            details
+        )
+
+        val revision = try {
+            link(item)
+            uploadSettings(session, item.id, null, subset)
+        } catch (e: Exception) {
+            runCatching { MarketplaceApi.deleteMarketplaceItem(session, item.id) }
+            throw e
+        }
+        return item to revision
+    }
+
+    private fun track(
+        item: MarketplaceItem,
+        revisionId: Int,
+        chain: List<Step>,
+        base: Map<String, String>?
+    ) = updateTracking {
+        itemId = item.id
+        itemName = item.name
+        itemUid = item.owner.uid
+        itemAuthor = item.owner.nickname.orEmpty()
+        this.revisionId = revisionId
+        chainText = encodeChain(chain)
+        baseText = base?.let(::encodeHashes).orEmpty()
+        baselineText = encodeHashes(snapshot())
+        state = State.TRACKED
+        localName = ""
+    }
+
+    private class Subset(val modules: Set<String>, val spoofers: Boolean)
+
+    private fun changedSince(hashes: Map<String, String>): Subset {
+        val changed = snapshot().filter { (name, hash) -> hashes[name] != hash }.keys
+        return Subset(changed - SPOOFERS, SPOOFERS in changed)
+    }
+
+    private suspend fun uploadSettings(
+        session: OAuthSession,
+        itemId: Int,
+        changelog: String?,
+        subset: Subset?
+    ): MarketplaceItemRevision {
+        val settings = withContext(Dispatchers.Main) {
+            val buffer = FastByteArrayOutputStream()
+            buffer.writer().use { writer ->
+                if (subset == null) {
+                    AutoConfig.serializeAutoConfig(writer)
+                } else {
+                    AutoConfig.serializeAutoConfig(
+                        writer,
+                        modules = subset.modules,
+                        includeSpoofers = subset.spoofers
+                    )
+                }
+            }
+            buffer.toByteArray()
+        }
+
+        val revision = MarketplaceApi.createMarketplaceItemRevision(
+            session,
+            itemId,
+            "config.json",
+            toRequestBody(settings, HttpClient.MediaTypes.OCTET_STREAM),
+            version = LiquidBounce.clientVersion,
+            changelog = changelog,
+            includesBinds = false
+        )
+
+        cacheFile(itemId, revision.id).apply { parentFile.mkdirs() }.toPath().atomicWrite { it.writeBytes(settings) }
+        return revision
+    }
+
+    private fun ItemDependencies.configSteps() = configs.map { Step(it.item.id, it.revision.id) }
+
+    private suspend fun readConfigs(steps: List<Step>) = steps.map { readConfig(it.itemId, it.revisionId) }
+
+    private suspend fun readConfig(itemId: Int, revisionId: Int): JsonObject {
+        val file = revisionFile(itemId, revisionId)
+        return withContext(Dispatchers.IO) {
+            AutoConfig.readAutoConfig(file.bufferedReader())
+        }
+    }
+
+    /**
+     * The cached file of a revision, downloaded when missing.
+     */
+    private suspend fun revisionFile(itemId: Int, revisionId: Int): File {
+        val file = cacheFile(itemId, revisionId)
+        if (!file.exists()) {
+            file.parentFile.mkdirs()
+            val part = file.resolveSibling("${file.name}.part")
+            HttpClient.download(MarketplaceApi.downloadRevision(itemId, revisionId), part)
+            check(part.renameTo(file)) { "Failed to store revision $revisionId" }
+        }
+        return file
+    }
+
+    /**
+     * Backs up the current settings unless a backup exists, then applies [configs] in order. A
+     * failed apply puts back the backup it just took.
+     *
+     * @return the settings before the last config, when there was more than one
+     */
+    private fun apply(configs: List<JsonObject>, modules: Collection<ValueGroup>): Map<String, String>? {
+        val createdBackup = !hasBackup || !backupFile(backupName).exists()
+        if (createdBackup) {
+            val name = "marketplace_preload_${System.currentTimeMillis()}"
+            ConfigSystem.backup(name, backedUpConfigs)
+            updateTracking { backupName = name }
+        }
+
+        var base: Map<String, String>? = null
+        withoutDetection {
+            try {
+                AutoConfig.withLoading {
+                    configs.forEachIndexed { index, config ->
+                        if (index == configs.lastIndex && index > 0) {
+                            base = snapshot()
+                        }
+                        AutoConfig.loadAutoConfig(config, modules)
+                    }
+                }
+            } catch (e: Exception) {
+                if (createdBackup) {
+                    AutoConfig.withLoading {
+                        ConfigSystem.restore(backupName)
+                    }
+                    backupFile(backupName).delete()
+                    updateTracking { backupName = "" }
+                }
+                throw e
+            }
+        }
+        return base
+    }
+
+    private fun recheck() {
+        if (state == State.NONE) {
+            return
+        }
+
+        val next = if (snapshot() == decodeHashes(baselineText)) State.TRACKED else State.EDITING
+        if (next != state) {
+            updateTracking { state = next }
+        }
+    }
+
+    /**
+     * A hash per module and one for the spoofers. Export metadata such as date and server
+     * would make every snapshot differ, so it stays out.
+     */
+    private fun snapshot(): Map<String, String> = buildMap {
+        ConfigSystem.serializeValueGroup(ModuleManager.modulesConfig, publicGson)
+            .asJsonObject["value"].asJsonArray.forEach { module ->
+                this[module.asJsonObject["name"].asString] = sha256Hex(module.toString())
+            }
+        this[SPOOFERS] = sha256Hex(ConfigSystem.serializeValueGroup(SpooferManager, publicGson).toString())
+    }
+
+    private fun encodeHashes(hashes: Map<String, String>) = publicGson.toJson(hashes)
+
+    private fun decodeHashes(text: String): Map<String, String> =
+        if (text.isEmpty()) {
+            emptyMap()
+        } else {
+            publicGson.fromJson(text, JsonObject::class.java).entrySet().associate { it.key to it.value.asString }
+        }
+
+    private fun encodeChain(chain: List<Step>) = chain.joinToString(",") { "${it.itemId}:${it.revisionId}" }
+
+    private fun clearItem() {
+        state = State.NONE
+        localName = ""
+        itemId = 0
+        itemName = ""
+        itemUid = ""
+        itemAuthor = ""
+        revisionId = 0
+        chainText = ""
+        baseText = ""
+        baselineText = ""
+    }
+
+    private fun reset() = updateTracking {
+        clearItem()
+        backupName = ""
+    }
+
+    private inline fun withoutDetection(block: () -> Unit) {
+        suppressDetection = true
+        try {
+            block()
+        } finally {
+            suppressDetection = false
+        }
+    }
+
+    private inline fun updateTracking(block: ConfigTracker.() -> Unit) {
+        withoutDetection { block() }
+        detectionJob?.cancel()
+        ConfigSystem.store(this)
+        EventManager.callEvent(RefreshArrayListEvent)
+    }
+
+}

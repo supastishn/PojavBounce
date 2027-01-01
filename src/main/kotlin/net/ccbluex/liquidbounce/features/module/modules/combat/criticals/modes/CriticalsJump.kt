@@ -18,47 +18,44 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes
 
-import com.google.gson.JsonObject
 import net.ccbluex.fastutil.component1
 import net.ccbluex.fastutil.component2
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.PlayerJumpEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoclicker.ModuleAutoClicker
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoclicker.ModuleTriggerBot
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.allowsCriticalHit
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
-import net.ccbluex.liquidbounce.features.module.modules.misc.debugrecorder.modes.GenericDebugRecorder
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
-import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.combat.findEnemies
-import net.ccbluex.liquidbounce.utils.entity.FallingPlayer
-import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayer
-import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
-import net.minecraft.world.entity.Entity
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
+import net.ccbluex.liquidbounce.utils.client.ServerObserver
+import net.ccbluex.liquidbounce.utils.combat.CombatManager
+import net.ccbluex.liquidbounce.utils.entity.fallingPlayer
+import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
-import net.minecraft.world.phys.Vec3
 
-object CriticalsJump : Choice("Jump") {
+object CriticalsJump : Mode("Jump") {
 
-    override val parent: ChoiceConfigurable<*>
+    override val parent: ModeValueGroup<*>
         get() = ModuleCriticals.modes
 
     // There are different possible jump heights to crit enemy
     //   Hop: 0.1 (like in Wurst-Client)
     //   LowJump: 0.3425 (for some weird AAC version)
     //
-    val height by float("Height", 0.42f, 0.1f..0.42f)
+    private val height by float("Height", LivingEntity.BASE_JUMP_POWER, 0.1f..LivingEntity.BASE_JUMP_POWER)
 
     // Jump crit should just be active until an enemy is in your reach to be attacked
-    val range by float("Range", 4f, 1f..6f)
+    private val range by float("Range", 4f, 1f..6f)
 
     private val optimizeForCooldown by boolean("OptimizeForCooldown", true)
 
     private val checkKillaura by boolean("CheckKillaura", false)
     private val checkAutoClicker by boolean("CheckAutoClicker", false)
+    private val checkTriggerBot by boolean("CheckTriggerBot", false)
     private val canBeSeen by boolean("CanBeSeen", true)
 
     /**
@@ -83,7 +80,7 @@ object CriticalsJump : Choice("Jump") {
             return@handler
         }
 
-        val enemies = world.findEnemies(0f..range)
+        val enemies = ModuleCriticals.customTargets.findEnemies(0f, range)
             .filter { (entity, _) -> !canBeSeen || player.hasLineOfSight(entity) }
 
         // Change the jump motion only if the jump is a normal jump (small jumps, i.e. honey blocks
@@ -98,7 +95,7 @@ object CriticalsJump : Choice("Jump") {
     private val jumpHandler = handler<PlayerJumpEvent> { event ->
         // The `value`-option only changes *normal jumps* with upwards velocity 0.42.
         // Jumps with lower velocity (i.e. from honey blocks) are not affected.
-        val isJumpNormal = event.motion == 0.42f
+        val isJumpNormal = event.motion == LivingEntity.BASE_JUMP_POWER
 
         // Is the jump a normal jump and auto-jumping is enabled.
         if (isJumpNormal && adjustNextJump) {
@@ -112,7 +109,8 @@ object CriticalsJump : Choice("Jump") {
      * will try to attack the enemy anyway. To maximise damage, this function is used to determine
      * whether it is worth to wait for the fall.
      */
-    fun shouldWaitForCrit(target: Entity, ignoreState: Boolean = false): Boolean {
+    @Suppress("CognitiveComplexMethod", "LongMethod")
+    fun shouldWaitForCrit(ignoreState: Boolean = false): Boolean {
         if (!isActive() && !ignoreState) {
             return false
         }
@@ -121,108 +119,75 @@ object CriticalsJump : Choice("Jump") {
             return false
         }
 
-        if (!allowsCriticalHit() || player.deltaMovement.y < -0.08) {
+        // If general critical conditions are not met, don't wait.
+        if (!allowsCriticalHit(ignoreOnGround = true)) {
+            return false
+        }
+
+        val onGround = player.onGround()
+        val isJumping = player.input.keyPresses.jump || adjustNextJump
+
+        // If player is on ground and not trying to jump, no need to wait for a crit.
+        if (onGround && !isJumping) {
             return false
         }
 
         val nextPossibleCrit = calculateTicksUntilNextCrit()
-        val gravity = 0.08
-        val ticksTillFall = (player.deltaMovement.y / gravity).toFloat()
-        val ticksTillCrit = nextPossibleCrit.coerceAtLeast(ticksTillFall)
-        val hitProbability = 0.75f
-        val damageOnCrit = 0.5f * hitProbability
-        val damageLostWaiting = getCooldownDamageFactor(player, ticksTillCrit)
 
-        val (simulatedPlayerPos, simulatedTargetPos) = if (target is Player) {
-            predictPlayerPos(target, ticksTillCrit.toInt())
-        } else {
-            player.position() to target.position()
+        // If player is already falling in the air
+        if (!onGround && player.deltaMovement.y <= 0.0) {
+            // If already capable of landing a critical hit right now, don't wait!
+            if (player.fallDistance > 0.0 && CombatManager.attackCooldownProgress() > 0.9f) {
+                return false
+            }
+
+            // If cooldown is not ready yet during fall, check if cooldown will recover before landing
+            val collision = player.fallingPlayer().findCollision((nextPossibleCrit + 1.0f).toInt())
+            return collision == null || collision.tick >= nextPossibleCrit.toInt()
         }
 
-        ModuleDebug.debugParameter(ModuleCriticals, "timeToCrit", ticksTillCrit)
+        // If player is rising (in jump) or starting a jump on ground
+        val initialMotionY = if (onGround) height.toDouble() else player.deltaMovement.y
+        val gravity = 0.08
+        val ticksTillFall = (initialMotionY / gravity).toFloat()
+        val ticksTillCrit = nextPossibleCrit.coerceAtLeast(ticksTillFall)
 
-        GenericDebugRecorder.recordDebugInfo(ModuleCriticals, "critEstimation", JsonObject().apply {
-            addProperty("ticksTillCrit", ticksTillCrit)
-            addProperty("damageOnCrit", damageOnCrit)
-            addProperty("damageLostWaiting", damageLostWaiting)
-            add("player", GenericDebugRecorder.debugObject(player))
-            add("target", GenericDebugRecorder.debugObject(target))
-            addProperty("simulatedPlayerPos", simulatedPlayerPos.toString())
-            addProperty("simulatedTargetPos", simulatedTargetPos.toString())
-        })
+        ModuleCriticals.debugParameter("timeToCrit") { ticksTillCrit }
 
-        GenericDebugRecorder.debugEntityIn(target, ticksTillCrit.toInt())
+        // Check whether player will hit the ground before reaching falling critical state
+        val simulatedFallingPlayer = if (onGround) {
+            player.fallingPlayer(motion = player.deltaMovement.add(0.0, initialMotionY, 0.0))
+        } else {
+            player.fallingPlayer()
+        }
 
-        if (damageOnCrit <= damageLostWaiting) {
+        val collision = simulatedFallingPlayer.findCollision((ticksTillCrit + 5.0f).toInt())
+        // If player lands before reaching the apex/crit tick, cannot land a crit by waiting
+        if (collision != null && collision.tick < ticksTillFall.toInt()) {
             return false
         }
 
-        if (FallingPlayer.fromPlayer(player).findCollision((ticksTillCrit * 1.3f).toInt()) == null) {
-            return true
-        }
-
-        return false
+        return true
     }
 
     private fun calculateTicksUntilNextCrit(): Float {
         val durationToWait = player.currentItemAttackStrengthDelay * 0.9F - 0.5F
-        val waitedDuration = player.attackStrengthTicker.toFloat()
+        val waitedDuration = CombatManager.attackCooldownTicks().toFloat()
 
-        return (durationToWait - waitedDuration).coerceAtLeast(0.0f)
+        // Server ticks left, which pass slower than ours while the server lags
+        return ((durationToWait - waitedDuration) / ServerObserver.tickSpeed.toFloat()).coerceAtLeast(0.0f)
     }
 
-    private fun getCooldownDamageFactor(player: Player, tickDelta: Float): Float {
-        val base = ((tickDelta + 0.5f) / player.currentItemAttackStrengthDelay)
-
-        return (0.2f + base * base * 0.8f).coerceAtMost(1.0f)
-    }
-
-    /**
-     * This function simulates a chase between the player and the target. The target continues its motion, the player
-     * too but changes their rotation to the target after some reaction time.
-     */
-    private fun predictPlayerPos(target: Player, ticks: Int): Pair<Vec3, Vec3> {
-        // Ticks until the player
-        val reactionTime = 10
-
-        val simulatedPlayer = SimulatedPlayer.fromClientPlayer(
-            SimulatedPlayer.SimulatedPlayerInput.fromClientPlayer(DirectionalInput(player.input))
-        )
-        val simulatedTarget = SimulatedPlayer.fromOtherPlayer(
-            target,
-            SimulatedPlayer.SimulatedPlayerInput.guessInput(target)
-        )
-
-        for (i in 0 until ticks) {
-            // Rotate to the target after some time
-            if (i == reactionTime) {
-                simulatedPlayer.yaw = Rotation.lookingAt(point = target.position(), from = simulatedPlayer.pos).yaw
-            }
-
-            simulatedPlayer.tick()
-            simulatedTarget.tick()
-        }
-
-        return simulatedPlayer.pos to simulatedTarget.pos
-    }
-
-    fun shouldWaitForJump(initialMotion: Float = 0.42f): Boolean {
+    fun shouldWaitForJump(initialMotion: Float = LivingEntity.BASE_JUMP_POWER): Boolean {
         if (!allowsCriticalHit(true) || !running) {
             return false
         }
 
-        val ticksTillFall = initialMotion / 0.08f
+        val ticksTillFall = initialMotion / LivingEntity.DEFAULT_BASE_GRAVITY.toFloat()
         val nextPossibleCrit = calculateTicksUntilNextCrit()
 
-        var ticksTillNextOnGround = FallingPlayer(
-            player,
-            player.x,
-            player.y,
-            player.z,
-            player.deltaMovement.x,
-            player.deltaMovement.y + initialMotion,
-            player.deltaMovement.z,
-            player.yRot
+        var ticksTillNextOnGround = player.fallingPlayer(
+            motion = player.deltaMovement.add(0.0, initialMotion.toDouble(), 0.0)
         ).findCollision((ticksTillFall * 3.0f).toInt())?.tick
 
         if (ticksTillNextOnGround == null) {
@@ -241,13 +206,14 @@ object CriticalsJump : Choice("Jump") {
             return false
         }
 
-        // if both module checks are disabled, we can safely say that we are active
-        if (!checkKillaura && !checkAutoClicker) {
+        // if all module checks are disabled, we can safely say that we are active
+        if (!checkKillaura && !checkAutoClicker && !checkTriggerBot) {
             return true
         }
 
         return (ModuleKillAura.running && checkKillaura) ||
-            (ModuleAutoClicker.running && checkAutoClicker)
+            (ModuleAutoClicker.running && checkAutoClicker) ||
+            (ModuleTriggerBot.running && checkTriggerBot)
     }
 
 }

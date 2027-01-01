@@ -21,13 +21,14 @@
     import ItemListSetting from "../list/ItemListSetting.svelte";
     import RegistryListSetting from "../list/RegistryListSetting.svelte";
     import CurveSetting from "../CurveSetting.svelte";
+    import InventoryLayoutSetting from "../inventoryLayout/InventoryLayoutSetting.svelte";
 
     export let setting: ModuleSetting;
     export let path: string;
 </script>
 
 
-<div in:slide|global={{duration: 200, axis: "y"}} out:slide|global={{duration: 200, axis: "y"}}>
+<div in:slide|global={{duration: 150, axis: "y"}} out:slide|global={{duration: 120, axis: "y"}}>
     {#if setting.valueType === "BOOLEAN"}
         <BooleanSetting bind:setting={setting} on:change/>
     {:else if setting.valueType === "CHOICE"}
@@ -58,17 +59,23 @@
         <MutableListSetting bind:setting={setting} on:change/>
     {:else if setting.valueType === "ITEM_LIST" }
         <ItemListSetting {path} bind:setting={setting} on:change/>
-    {:else if setting.valueType === "REGISTRY_LIST" }
+    {:else if setting.valueType === "REGISTRY_LIST" || setting.valueType === "REGISTRY_MUTABLE_LIST" }
         <RegistryListSetting {path} bind:setting={setting} on:change/>
     {:else if setting.valueType === "BIND"}
         <BindSetting bind:setting={setting} on:change/>
-    {:else if setting.valueType === "VECTOR3_I" || setting.valueType === "VECTOR3_D" }
-        <VectorSetting bind:setting={setting} on:change/>
+    {:else if setting.valueType === "VECTOR3_I" }
+        <VectorSetting vecAxes={["x", "y", "z"]} step={1} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "VECTOR3_D" }
+        <VectorSetting vecAxes={["x", "y", "z"]} step={0.01} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "VECTOR2_F" }
+        <VectorSetting vecAxes={["x", "y"]} step={0.01} bind:setting={setting} on:change/>
     {:else if setting.valueType === "KEY"}
         <KeySetting bind:setting={setting} on:change/>
     {:else if setting.valueType === "CURVE"}
         <CurveSetting {path} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "INVENTORY_LAYOUT"}
+        <InventoryLayoutSetting {path} bind:setting={setting} on:change/>
     {:else}
-        <div style="color: white">Unsupported setting {setting.valueType}</div>
+        <div style="color: var(--clickgui-text-color)">Unsupported setting {setting.valueType}</div>
     {/if}
 </div>

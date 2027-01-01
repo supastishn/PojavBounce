@@ -19,11 +19,14 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.fastutil.complement
+import net.ccbluex.fastutil.enumSetOf
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.computedOn
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.event.requires
 import net.ccbluex.liquidbounce.event.tickConditional
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.event.waitTicks
@@ -32,15 +35,16 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRequirements
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleBlink
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.point.PointTracker
 import net.ccbluex.liquidbounce.utils.aiming.projectiles.SituationalProjectileAngleCalculator
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
+import net.ccbluex.liquidbounce.utils.network.releaseUsingItemInTickLoop
 import net.ccbluex.liquidbounce.utils.collection.itemSortedSetOf
 import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
@@ -56,13 +60,15 @@ import net.ccbluex.liquidbounce.utils.kotlin.random
 import net.ccbluex.liquidbounce.utils.math.sq
 import net.ccbluex.liquidbounce.utils.render.TargetRenderer
 import net.ccbluex.liquidbounce.utils.render.trajectory.TrajectoryInfo
+import net.ccbluex.liquidbounce.utils.world.entityGetter
+import net.ccbluex.liquidbounce.utils.world.firstOrNull
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+import net.minecraft.world.entity.EntityTypes
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.projectile.FishingHook
 import net.minecraft.world.item.Items
 import net.minecraft.world.phys.Vec3
 import java.util.function.BooleanSupplier
-import java.util.function.Function
 
 /**
  * Auto use fishing rod for combat.
@@ -80,19 +86,22 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
     private val maxEnemiesNearby by int("MaxEnemiesNearby", 1, 0..10) // 0 = no limit
     private val minHealth by float("MinHealth", 10f, 1f..20f)
     private val minTargetHealth by float("MinTargetHealth", 4f, 1f..20f)
-    private val requires by multiEnumChoice<KillAuraRequirements>("Requires")
+    private val requirements by multiEnumChoice<KillAuraRequirements>(
+        "Requires",
+        choices = enumSetOf(KillAuraRequirements.EMPTY_HAND).complement()
+    )
     private val ignores by multiEnumChoice<Ignore>("Ignore")
     private val holdingItemsForIgnore by items(
         "HoldingItemsForIgnore",
         itemSortedSetOf(Items.BOW, Items.CROSSBOW, Items.TRIDENT, Items.FIRE_CHARGE, Items.ENDER_PEARL)
     )
     private val targetTracker = tree(TargetTracker(TargetPriority.DISTANCE))
-    private val pointTracker = tree(PointTracker(this))
+    private val pointTracker = tree(PointTracker(this) { rotations.aim })
 
-    private val rotationConfigurable = tree(RotationsConfigurable(this))
+    private val rotations = tree(RotationsValueGroup(this))
     private val aimOffThreshold by float("AimOffThreshold", 5f, 2f..10f)
 
-    private val swingMode by enumChoice("SwingMode", SwingMode.DO_NOT_HIDE)
+    private val swingMode by enumChoice("SwingMode", SwingMode.DO_NOT_HIDE, SwingMode.INTERACT_CHOICES)
 
     init {
         tree(TargetRenderer(this, targetTracker))
@@ -104,7 +113,7 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
     private val cooldown by intRange("Cooldown", 4..8, 1..50, "ticks")
 
     private val requirementsMet
-        get() = requires.all { it.asBoolean }
+        get() = requirements.all { it.asBoolean }
             && !ignores.any { it.asBoolean }
             && player.health > minHealth
             && availableRodSlot != null
@@ -112,15 +121,15 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
             && !ModuleBlink.running
             && !ModuleScaffold.running
             && !ModuleFreeze.running
-            && maxEnemiesNearby == 0 || targetTracker.countTargets() <= maxEnemiesNearby
+            && (maxEnemiesNearby == 0 || targetTracker.countTargets() <= maxEnemiesNearby)
 
     private var fishingBobberEntity by computedOn<GameTickEvent, FishingHook?>(
         priority = FIRST_PRIORITY,
         initialValue = null,
     ) { _, _ ->
-        world.entitiesForRendering().firstOrNull { entity ->
-            entity is FishingHook && entity.playerOwner === player
-        } as FishingHook?
+        world.entityGetter.firstOrNull(EntityTypes.FISHING_BOBBER) {
+            it.playerOwner === player
+        }
     }
 
     private var availableRodSlot by computedOn<GameTickEvent, HotbarItemSlot?>(
@@ -148,11 +157,7 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
         } ?: return@handler
 
         val rotation = gravityType.apply(target) ?: return@handler
-        RotationManager.setRotationTarget(
-            rotationConfigurable.toRotationTarget(rotation, considerInventory = false),
-            Priority.IMPORTANT_FOR_USAGE_1,
-            this
-        )
+        rotations.rotateTo(rotation, Priority.IMPORTANT_FOR_USAGE_1)
     }
 
     @Suppress("unused")
@@ -168,7 +173,7 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
         val target = targetTracker.target ?: return@tickHandler
 
         val rotation = gravityType.apply(target) ?: return@tickHandler
-        val rotationDifference = RotationManager.serverRotation.angleTo(rotation)
+        val rotationDifference = RotationManager.serverRotation.directionAngleTo(rotation)
         if (rotationDifference > aimOffThreshold) return@tickHandler
 
         // If the player used rod manually, skip use
@@ -191,6 +196,8 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
         val maxRangeSq = (range.endInclusive + currentScanExtraRange).sq()
         val minRangeSq = range.start.sq()
 
+        requires { slot.itemStack.`is`(Items.FISHING_ROD) }
+
         // 3. timeout / hit entity / no movement / out of range
         tickConditional(hitTimeout) {
             fishingBobberEntity?.hookedIn != null ||
@@ -201,25 +208,24 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
         // 4. pull
         // 5. reset slot (this ticksUntilReset will override prev action)
         useHotbarSlotOrOffhand(slot, slotResetDelay.random(), swingMode = swingMode)
-
         waitTicks(cooldown.random())
     }
 
     override fun onDisabled() {
         targetTracker.reset()
         fishingBobberEntity?.let {
-            interaction.releaseUsingItem(player)
+            interaction.releaseUsingItemInTickLoop()
             fishingBobberEntity = null
         }
         availableRodSlot = null
         SilentHotbar.resetSlot(this)
     }
 
-    private enum class GravityType(override val choiceName: String) : NamedChoice, Function<LivingEntity, Rotation?> {
+    private enum class GravityType(override val tag: String) : Tagged {
         LINEAR("Linear"),
         PROJECTILE("Projectile");
 
-        override fun apply(target: LivingEntity): Rotation? = when (this) {
+        fun apply(target: LivingEntity): Rotation? = when (this) {
             LINEAR -> {
                 val eyes = player.eyePosition
                 val point = pointTracker.findPoint(eyes, target, 1)
@@ -234,13 +240,13 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
         }
     }
 
-    private enum class Ignore(override val choiceName: String) : NamedChoice, BooleanSupplier {
+    private enum class Ignore(override val tag: String) : Tagged, BooleanSupplier {
         OPEN_INVENTORY("OpenInventory"),
         USING_ITEM("UsingItem"),
         HOLDING_CONSUMABLE("HoldingConsumable");
 
         override fun getAsBoolean(): Boolean = when (this) {
-            OPEN_INVENTORY -> InventoryManager.isInventoryOpen || mc.screen is AbstractContainerScreen<*>
+            OPEN_INVENTORY -> InventoryManager.isInventoryOpen || mc.gui.screen() is AbstractContainerScreen<*>
             USING_ITEM -> player.isUsingItem
             HOLDING_CONSUMABLE -> player.mainHandItem.isConsumable || player.offhandItem.isConsumable
         }

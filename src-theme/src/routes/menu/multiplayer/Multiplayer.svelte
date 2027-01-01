@@ -4,19 +4,18 @@
     import BottomButtonWrapper from "../common/buttons/BottomButtonWrapper.svelte";
     import ButtonContainer from "../common/buttons/ButtonContainer.svelte";
     import IconTextButton from "../common/buttons/IconTextButton.svelte";
-    import Menu from "../common/Menu.svelte";
     import Search from "../common/Search.svelte";
     import MenuListItem from "../common/menulist/MenuListItem.svelte";
     import MenuListItemButton from "../common/menulist/MenuListItemButton.svelte";
-    import {onMount} from "svelte";
+    import {onDestroy, onMount} from "svelte";
     import {
-        browse,
+        openLink,
         connectToServer,
         getClientInfo,
+        getLanServers,
         getModule,
         getProtocols,
         getSelectedProtocol,
-        getServers,
         getSpooferSettings,
         openScreen,
         orderServers,
@@ -26,7 +25,6 @@
         setSpooferSettings
     } from "../../../integration/rest";
     import type {ClientInfo, ConfigurableSetting, Protocol, Server} from "../../../integration/types";
-    import {listen} from "../../../integration/ws";
     import TextComponent from "../common/TextComponent.svelte";
     import MenuListItemTag from "../common/menulist/MenuListItemTag.svelte";
     import SingleSelect from "../common/setting/select/SingleSelect.svelte";
@@ -34,11 +32,17 @@
     import AddServerModal from "./AddServerModal.svelte";
     import DirectConnectModal from "./DirectConnectModal.svelte";
     import EditServerModal from "./EditServerModal.svelte";
-    import type {ServerPingedEvent} from "../../../integration/events";
     import ButtonSetting from "../common/setting/ButtonSetting.svelte";
     import Divider from "../common/optionbar/Divider.svelte";
     import WrappedSetting from "../common/setting/WrappedSetting.svelte";
     import SwitchSetting from "../common/setting/SwitchSetting.svelte";
+    import {
+        clearServerPrefetch,
+        lanServersStore,
+        prefetchServers,
+        refreshServersStore,
+        serversStore
+    } from "./server_store";
 
     let onlineOnly = false;
     let searchQuery = "";
@@ -49,20 +53,21 @@
     let currentEditServer: Server | null = null;
 
     $: {
-        let filteredServers = servers;
+        let combined = [...servers, ...lanServers];
         if (onlineOnly) {
-            filteredServers = filteredServers.filter(s => s.ping > 0);
+            combined = combined.filter(s => s.ping > 0);
         }
         if (searchQuery) {
-            filteredServers = filteredServers.filter(s => s.name.toLowerCase().includes(searchQuery.toLowerCase()));
+            combined = combined.filter(s => s.name.toLowerCase().includes(searchQuery.toLowerCase()));
         }
-        renderedServers = filteredServers;
+        renderedServers = combined;
     }
 
     let clientInfo: ClientInfo | null = null;
     let autoConfig = false;
     let spooferConfigurable: ConfigurableSetting | null = null;
-    let servers: Server[] = [];
+    $: servers = $serversStore;
+    $: lanServers = $lanServersStore;
     let renderedServers: Server[] = [];
     let protocols: Protocol[] = [];
     let selectedProtocol: Protocol = {
@@ -70,42 +75,43 @@
         version: -1
     };
 
-    // The amount of times the server list has been sorted.
-    // It is only used in the key-block below to cause a full re-render after the server have been sorted.
-    // This is necessary because LiquidBounce references servers by their index (the id).
-    // The id does not change when the element is being sorted.
-    // I'm not keying on 'servers' because I don't want to re-render the entire list every time a ping event is received.
-    // This is a hack and there should be a better solution.
-    let timesSorted = 0;
+    let lanPollInterval: ReturnType<typeof setInterval> | null = null;
 
     onMount(async () => {
-        clientInfo = await getClientInfo();
-        spooferConfigurable = await getSpooferSettings();
-        autoConfig = (await getModule("AutoConfig")).enabled;
-        await refreshServers();
-        renderedServers = servers;
-        protocols = await getProtocols();
-        selectedProtocol = await getSelectedProtocol();
-    });
+        prefetchServers();
 
-    listen("serverPinged", (pingedEvent: ServerPingedEvent) => {
-        const server = pingedEvent.server;
-        servers = servers.map((s) => {
-            if (s.address === server.address) {
-                const clone = structuredClone(server);
-                clone.id = s.id;
-                clone.name = s.name;
-                clone.resourcePackPolicy = s.resourcePackPolicy;
-                return clone;
-            } else {
-                return s;
-            }
-        });
+        const [info, spoofer, autoConfigModule, loadedProtocols, currentProtocol] = await Promise.all([
+            getClientInfo(),
+            getSpooferSettings(),
+            getModule("AutoConfig"),
+            getProtocols(),
+            getSelectedProtocol()
+        ]);
+
+        clientInfo = info;
+        spooferConfigurable = spoofer;
+        autoConfig = autoConfigModule.enabled;
+        protocols = loadedProtocols;
+        selectedProtocol = currentProtocol;
+
+        // Poll for LAN servers every 3 seconds
+        lanPollInterval = setInterval(refreshLanServers, 3000);
     });
 
     async function refreshServers() {
-        servers = await getServers();
+        await refreshServersStore();
     }
+
+    async function refreshLanServers() {
+        lanServersStore.set(await getLanServers());
+    }
+
+    onDestroy(() => {
+        if (lanPollInterval !== null) {
+            clearInterval(lanPollInterval);
+        }
+        clearServerPrefetch();
+    });
 
     async function removeServer(index: number) {
         await removeServerRest(index);
@@ -136,11 +142,13 @@
         selectedProtocol = await getSelectedProtocol();
     }
 
-    async function handleServerSort(e: CustomEvent<{ newOrder: number[] }>) {
-        await orderServers(e.detail.newOrder);
-        await refreshServers();
-        renderedServers = servers;
-        timesSorted++; // See declaration
+    async function handleServerSort(e: CustomEvent<{ newOrder: number[]; complete: () => void }>) {
+        try {
+            await orderServers(e.detail.newOrder);
+            await refreshServers();
+        } finally {
+            e.detail.complete();
+        }
     }
 
     function handleSearch(e: CustomEvent<{ query: string }>) {
@@ -167,75 +175,79 @@
 </script>
 
 <AddServerModal bind:visible={addServerModalVisible} on:serverAdd={refreshServers}/>
+
 {#if currentEditServer}
     <EditServerModal bind:visible={editServerModalVisible} address={currentEditServer.address}
                      name={currentEditServer.name} on:serverEdit={refreshServers} id={currentEditServer.id}
                      resourcePackPolicy={currentEditServer.resourcePackPolicy}/>
 {/if}
+
 <DirectConnectModal bind:visible={directConnectModalVisible}/>
-<Menu>
-    <OptionBar>
-        <Search on:search={handleSearch}/>
 
-        <SwitchSetting title="Online only" bind:value={onlineOnly}/>
-        <Divider/>
-        <SwitchSetting title="Auto Config" bind:value={autoConfig} on:change={updateAutoConfigState}/>
-        {#if spooferConfigurable}
-            <WrappedSetting bind:value={spooferConfigurable} on:change={updateSpooferSettings} path="multiplayer.spoofer"/>
-        {/if}
-        {#if clientInfo && clientInfo.viaFabricPlus}
-            <SingleSelect title="Version" value={selectedProtocol.name} options={protocols.map(p => p.name)}
-                          on:change={changeProtocolVersion}/>
-            <ButtonSetting title="ViaFabricPlus" on:click={() => openScreen("viafabricplus_protocol_selection")}/>
-        {:else}
-            <ButtonSetting title="Install ViaFabricPlus" on:click={() => browse("VIAFABRICPLUS")}/>
-        {/if}
-    </OptionBar>
+<OptionBar>
+    <Search on:search={handleSearch}/>
 
-    <MenuList sortable={renderedServers.length === servers.length} elementCount={servers.length}
-              on:sort={handleServerSort}>
-        {#key timesSorted}
-            {#each renderedServers as server}
-                <MenuListItem imageText={server.ping > 0 ? `${server.ping}ms` : null}
-                              imageTextBackgroundColor={getPingColor(server.ping)}
-                              image={server.ping < 0 || !server.icon
-                            ? `${REST_BASE}/api/v1/client/resource?id=minecraft:textures/misc/unknown_server.png`
-                            :`data:image/png;base64,${server.icon}`}
-                              title={server.name}
-                              on:dblclick={() => connectToServer(server.address)}>
-                    <TextComponent allowPreformatting={true} preFormattingMonospace={false} slot="subtitle"
-                                   fontSize={18}
-                                   textComponent={server.ping <= 0 ? "§CCan't connect to server" : server.label}/>
+    <SwitchSetting title="Online only" bind:value={onlineOnly}/>
+    <Divider/>
+    <SwitchSetting title="Auto Config" bind:value={autoConfig} on:change={updateAutoConfigState}/>
+    {#if spooferConfigurable}
+        <WrappedSetting bind:value={spooferConfigurable} on:change={updateSpooferSettings} path="multiplayer.spoofer"/>
+    {/if}
+    {#if clientInfo && clientInfo.viaFabricPlus}
+        <SingleSelect title="Version" value={selectedProtocol.name} options={protocols.map(p => p.name)}
+                      on:change={changeProtocolVersion}/>
+        <ButtonSetting title="ViaFabricPlus" on:click={() => openScreen("viafabricplus_protocol_selection")}/>
+    {:else}
+        <ButtonSetting title="Install ViaFabricPlus" on:click={() => openLink("VIAFABRICPLUS")}/>
+    {/if}
+</OptionBar>
 
-                    <svelte:fragment slot="tag">
-                        {#if server.ping > 0}
-                            <MenuListItemTag text="{server.players.online}/{server.players.max} Players"/>
-                            <MenuListItemTag text={server.version}/>
-                        {/if}
-                    </svelte:fragment>
+<MenuList sortable={renderedServers.length === servers.length && lanServers.length === 0} elementCount={servers.length}
+          on:sort={handleServerSort}>
+    {#each renderedServers as server}
+        <MenuListItem imageText={server.ping > 0 ? `${server.ping}ms` : null}
+                      imageTextBackgroundColor={getPingColor(server.ping)}
+                      image={server.ping < 0 || !server.icon
+                        ? `${REST_BASE}/api/v1/client/resource?id=minecraft:textures/misc/unknown_server.png`
+                        :`data:image/png;base64,${server.icon}`}
+                      title={server.name}
+                      on:dblclick={() => connectToServer(server.address)}>
+            <TextComponent allowPreformatting={true} preFormattingMonospace={false} slot="subtitle"
+                           fontSize={18}
+                           textComponent={server.label}/>
 
-                    <svelte:fragment slot="active-visible">
-                        <MenuListItemButton title="Remove" icon="trash" on:click={() => removeServer(server.id)}/>
-                        <MenuListItemButton title="Edit" icon="pen-2" on:click={() => editServer(server)}/>
-                    </svelte:fragment>
+            <svelte:fragment slot="tag">
+                {#if server.lan}
+                    <MenuListItemTag text="LAN"/>
+                {/if}
+                {#if server.ping > 0}
+                    <MenuListItemTag text="{server.players.online}/{server.players.max} Players"/>
+                    <MenuListItemTag text={server.version}/>
+                {/if}
+            </svelte:fragment>
 
-                    <svelte:fragment slot="always-visible">
-                        <MenuListItemButton title="Join" icon="play" on:click={() => connectToServer(server.address)}/>
-                    </svelte:fragment>
-                </MenuListItem>
-            {/each}
-        {/key}
-    </MenuList>
+            <svelte:fragment slot="active-visible">
+                {#if !server.lan}
+                    <MenuListItemButton title="Remove" icon="trash" on:click={() => removeServer(server.id)}/>
+                    <MenuListItemButton title="Edit" icon="pen-2" on:click={() => editServer(server)}/>
+                {/if}
+            </svelte:fragment>
 
-    <BottomButtonWrapper>
-        <ButtonContainer>
-            <IconTextButton icon="icon-plus-circle.svg" title="Add" on:click={() => addServerModalVisible = true}/>
-            <IconTextButton icon="icon-plane.svg" title="Direct" on:click={() => directConnectModalVisible = true}/>
-            <IconTextButton icon="icon-refresh.svg" title="Refresh" on:click={refreshServers}/>
-        </ButtonContainer>
+            <svelte:fragment slot="always-visible">
+                <MenuListItemButton title="Join" icon="play" on:click={() => connectToServer(server.address)}/>
+            </svelte:fragment>
+        </MenuListItem>
+    {/each}
+</MenuList>
 
-        <ButtonContainer>
-            <IconTextButton icon="icon-back.svg" title="Back" on:click={() => openScreen("title")}/>
-        </ButtonContainer>
-    </BottomButtonWrapper>
-</Menu>
+<BottomButtonWrapper>
+    <ButtonContainer>
+        <IconTextButton icon="icon-plus-circle.svg" title="Add" on:click={() => addServerModalVisible = true}/>
+        <IconTextButton icon="icon-plane.svg" title="Direct" on:click={() => directConnectModalVisible = true}/>
+        <IconTextButton icon="icon-refresh.svg" title="Refresh" on:click={refreshServers}/>
+    </ButtonContainer>
+
+    <ButtonContainer>
+        <IconTextButton icon="icon-back.svg" title="Back" on:click={() => openScreen("title")}/>
+    </ButtonContainer>
+</BottomButtonWrapper>

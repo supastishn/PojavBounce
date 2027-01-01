@@ -18,8 +18,8 @@
  */
 package net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth
 
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.utils.aiming.aim.AimGoal
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 
 /**
@@ -28,7 +28,7 @@ import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
  *
  * It essentially does nothing.
  */
-class NoneAngleSmooth(parent: ChoiceConfigurable<*>) : AngleSmooth("None", parent) {
+class NoneAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("None", parent) {
 
     override fun calculateTicks(
         currentRotation: Rotation,
@@ -36,7 +36,7 @@ class NoneAngleSmooth(parent: ChoiceConfigurable<*>) : AngleSmooth("None", paren
     ): Int = 0
 
     override fun process(
-        rotationTarget: RotationTarget,
+        goal: AimGoal,
         currentRotation: Rotation,
         targetRotation: Rotation
     ): Rotation = currentRotation

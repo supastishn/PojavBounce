@@ -5,6 +5,8 @@
     import {convertToSpacedString, spaceSeperatedNames} from "../../../theme/theme_config";
     import ExpandArrow from "./common/ExpandArrow.svelte";
     import {setItem} from "../../../integration/persistent_storage";
+    import {flip} from "svelte/animate";
+    import {SortableList} from "@jhubbardsf/svelte-sortablejs";
 
     export let setting: ModuleSetting;
     export let path: string;
@@ -14,8 +16,19 @@
 
     let errorValue: string | null = null;
     let timeoutId: ReturnType<typeof setTimeout>;
+    let sortableRenderKey = 0;
+
+    $: choices = cSetting.isOrderSensitive
+        ? [...cSetting.value, ...cSetting.choices.filter(choice => !cSetting.value.includes(choice))]
+        : cSetting.choices;
 
     const dispatch = createEventDispatcher();
+
+    function setValue(value: string[]) {
+        cSetting.value = value;
+        setting = {...cSetting};
+        dispatch("change");
+    }
 
     function handleChange(v: string) {
         if (cSetting.value.includes(v)) {
@@ -31,13 +44,17 @@
                 return;
             }
 
-            cSetting.value = filtered;
+            setValue(filtered);
         } else {
-            cSetting.value = [...cSetting.value, v]
+            setValue([...cSetting.value, v]);
         }
+    }
 
-        setting = {...cSetting};
-        dispatch("change");
+    function handleSort(e: { oldDraggableIndex: number, newDraggableIndex: number }) {
+        const value = [...cSetting.value];
+        value.splice(e.newDraggableIndex, 0, ...value.splice(e.oldDraggableIndex, 1));
+        setValue(value);
+        sortableRenderKey++;
     }
 
     let expanded = localStorage.getItem(thisPath) === "true";
@@ -59,40 +76,46 @@
     </div>
 
     {#if expanded}
-        <div class="choices" transition:slide|global={{duration: 200, axis: "y"}}>
-            {#each cSetting.choices as choice (choice)}
-                <div
-                        class="choice"
-                        class:active={cSetting.value.includes(choice)}
-                        class:error={errorValue === choice}
-                        on:click={() => {
-                            handleChange(choice)
-                        }}
-                >
-                    {$spaceSeperatedNames ? convertToSpacedString(choice) : choice}
-                </div>
-            {/each}
+        <div class="choices" class:ordered={cSetting.isOrderSensitive}
+             transition:slide|global={{duration: 150, axis: "y"}}>
+            {#key sortableRenderKey}
+                <SortableList class="sortable" disabled={!cSetting.isOrderSensitive} draggable=".active"
+                              forceFallback={true} fallbackTolerance={3} animation={150} onUpdate={handleSort}>
+                    {#each choices as choice (choice)}
+                        <div
+                                class="choice"
+                                class:active={cSetting.value.includes(choice)}
+                                class:error={errorValue === choice}
+                                animate:flip={{duration: 200}}
+                                on:click={() => {
+                                    handleChange(choice)
+                                }}
+                        >
+                            {$spaceSeperatedNames ? convertToSpacedString(choice) : choice}
+                        </div>
+                    {/each}
+                </SortableList>
+            {/key}
         </div>
     {/if}
 </div>
 
 <style lang="scss">
-  @use "../../../colors.scss" as *;
 
   .setting {
     padding: 7px 0;
-    color: $clickgui-text-color;
+    color: var(--clickgui-text-color);
   }
 
   .title {
-    color: $clickgui-text-color;
+    color: var(--clickgui-text-color);
     font-size: 12px;
     font-weight: 600;
   }
 
   .choice {
-    color: $clickgui-text-dimmed-color;
-    background-color: rgba($clickgui-base-color, 0.3);
+    color: var(--clickgui-text-dimmed-color);
+    background-color: var(--clickgui-selection-chip-background-color);
     border-radius: 3px;
     padding: 3px 6px;
     cursor: pointer;
@@ -101,17 +124,17 @@
     overflow-wrap: anywhere;
 
     &:hover {
-      color: $clickgui-text-color;
+      color: var(--clickgui-text-color);
     }
 
     &.error {
-      background-color: rgba($menu-error-color, 0.1) !important;
-      color: $menu-error-color !important;
+      background-color: var(--clickgui-selection-chip-remove-background-color) !important;
+      color: var(--clickgui-selection-chip-remove-color) !important;
     }
 
     &.active {
-      background-color: rgba($accent-color, 0.1);
-      color: $accent-color;
+      background-color: var(--clickgui-selection-chip-selected-background-color);
+      color: var(--clickgui-selection-chip-selected-color);
     }
   }
 
@@ -134,12 +157,19 @@
   }
 
   .choices {
-    border-left: solid 2px $accent-color;
-    color: $clickgui-text-color;
+    border-left: solid 2px var(--clickgui-setting-group-border-color);
+    color: var(--clickgui-text-color);
     padding: 7px 7px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 7px;
     font-size: 12px;
+
+    :global(.sortable) {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    &.ordered .choice.active {
+      cursor: grab;
+    }
   }
 </style>

@@ -1,6 +1,6 @@
 <script lang="ts">
-    import {quintOut} from "svelte/easing";
     import {fade} from "svelte/transition";
+    import {escapeLayer} from "../../../../../integration/escape";
 
     export let closeOnInternalClick: boolean;
 
@@ -25,6 +25,9 @@
             }
         }
     }
+
+    const layer = escapeLayer(() => expanded = false);
+    $: layer.setOpen(expanded);
 </script>
 
 <svelte:window on:click={handleWindowClick}/>
@@ -39,14 +42,13 @@
         <img src="img/menu/icon-select-arrow.svg" alt="expand">
     </div>
     {#if expanded}
-        <div class="options" transition:fade|global={{ duration: 200, easing: quintOut }}>
+        <div class="options" transition:fade|global={{ duration: 140 }}>
             <slot name="options"></slot>
         </div>
     {/if}
 </div>
 
 <style lang="scss">
-  @use "../../../../../colors.scss" as *;
 
   .select {
     cursor: pointer;
@@ -61,7 +63,7 @@
   }
 
   .header {
-    background-color: $accent-color;
+    background-color: var(--menu-select-header-background-color);
     padding: 20px;
     display: flex;
     column-gap: 20px;
@@ -71,7 +73,7 @@
     transition: ease border-radius .2s;
 
     .title {
-      color: $menu-text-color;
+      color: var(--menu-text-color);
       font-size: 20px;
       font-weight: 500;
     }
@@ -84,6 +86,6 @@
     border-radius: 0 0 5px 5px;
     max-height: 250px;
     overflow: auto;
-    background-color: rgba($menu-base-color, 0.9);
+    background-color: var(--menu-select-options-background-color);
   }
 </style>

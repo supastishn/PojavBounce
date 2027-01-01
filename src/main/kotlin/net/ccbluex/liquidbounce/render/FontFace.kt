@@ -21,20 +21,22 @@ package net.ccbluex.liquidbounce.render
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import net.ccbluex.liquidbounce.render.engine.FontId
+import net.ccbluex.liquidbounce.render.engine.font.FontId
 import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
+import net.ccbluex.liquidbounce.render.engine.font.FontStyle
+import net.ccbluex.liquidbounce.render.engine.font.GlyphPage.Companion.fontRasterizationLock
+import net.ccbluex.liquidbounce.render.engine.font.GlyphPage.Companion.fontRendererContext
+import net.ccbluex.liquidbounce.render.engine.font.TextMetrics
+import okio.ByteString
 import java.awt.Font
 import java.awt.image.BufferedImage
 import java.io.File
-import kotlin.jvm.Volatile
+import java.time.Instant
 
 class FontFace(
     val name: String,
     val size: Float,
-    /**
-     * The file of the font. If the font is a system font, this will be null.
-     */
-    val file: File? = null,
+    val source: Source = Source.Unspecified(Instant.now()),
 ) {
     /**
      * Style of the font. If an element is null, fall back to `[0]`
@@ -49,67 +51,115 @@ class FontFace(
      */
     private val styles: Array<FontId?> = arrayOfNulls(4)
 
-    @Volatile
-    private var cachedHash: Int = 0
+    /** How each style in [styles] lays out, filled by the same call. */
+    private val metrics: Array<TextMetrics?> = arrayOfNulls(4)
+
+    private var cachedRenderer: FontRenderer? = null
 
     // We only access it on the main thread so don't do synchronized
-    val renderer: FontRenderer by lazy(LazyThreadSafetyMode.NONE) {
-        FontRenderer(this, FontManager.glyphManager)
-    }
+    val renderer: FontRenderer
+        get() {
+            val glyphManager = FontManager.glyphManager
+            return cachedRenderer?.takeIf { it.glyphManager === glyphManager }
+                ?: FontRenderer(this, glyphManager).also { cachedRenderer = it }
+        }
 
     val plainStyle: FontId
         get() = requireNotNull(styles[0]) {
             "FontFace ${name}_$size has no plain style!"
         }
 
+    val plainMetrics: TextMetrics
+        get() = requireNotNull(metrics[0]) {
+            "FontFace ${name}_$size has no plain metrics!"
+        }
+
     val filledStyles: List<FontId> get() = styles.filterNotNull()
 
     fun style(style: Int): FontId? = styles.getOrNull(style)
 
+    internal suspend fun fillDerivedStyles(baseFont: Font) {
+        for (style in 0..3) {
+            val font = if (style == Font.PLAIN) baseFont else baseFont.deriveFont(style, size)
+            fillStyle(font, style)
+        }
+    }
+
     /**
      * Fills the font style at the given index.
      */
-    suspend fun fillStyle(font: Font, style: Int) {
+    suspend fun fillStyle(font: Font, style: @FontStyle Int) {
         if (style !in 0..3) {
-            error("Illegal Style $style, should be PLAIN/BOLD/ITALIC/BOLDITA")
+            error("Illegal Style $style, should be PLAIN/BOLD/ITALIC/BOLD+ITALIC")
         }
 
         withContext(Dispatchers.Default) {
-            val metrics = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB).createGraphics().apply {
-                setFont(font)
-            }.fontMetrics
+            val (fontId, textMetrics) = synchronized(fontRasterizationLock) {
+                val graphics = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB).createGraphics()
+                try {
+                    graphics.font = font
+                    val fontMetrics = graphics.fontMetrics
+                    val lineMetrics = font.getLineMetrics("Ag", graphics.fontRenderContext)
 
-            styles[style] = FontId(style, font, metrics.height.toFloat(), metrics.ascent.toFloat())
-            cachedHash = 0
+                    FontId(font) to TextMetrics(
+                        height = fontMetrics.height.toFloat(),
+                        ascent = fontMetrics.ascent.toFloat(),
+                        underlineOffset = lineMetrics.underlineOffset,
+                        underlineThickness = lineMetrics.underlineThickness,
+                        strikethroughOffset = lineMetrics.strikethroughOffset,
+                        strikethroughThickness = lineMetrics.strikethroughThickness,
+                        xHeight = font.heightAboveBaseline('x'),
+                        roundXHeight = font.heightAboveBaseline('o'),
+                        capHeight = font.heightAboveBaseline('H'),
+                    )
+                } finally {
+                    graphics.dispose()
+                }
+            }
+
+            styles[style] = fontId
+            metrics[style] = textMetrics
         }
     }
 
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is FontFace) return false
+    // The unhinted context keeps FreeType away from its autohinter, see GlyphPage.renderGlyphs
+    private fun Font.heightAboveBaseline(char: Char): Float {
+        if (!canDisplay(char)) {
+            return 0f
+        }
 
-        if (size != other.size) return false
-        if (name != other.name) return false
-        if (file != other.file) return false
-        if (!styles.contentEquals(other.styles)) return false
+        val outline = createGlyphVector(fontRendererContext, char.toString()).getGlyphOutline(0)
+        return -outline.bounds2D.minY.toFloat()
+    }
 
-        return true
+    override fun toString(): String {
+        return "FontFace(name='$name', size=$size, source=$source)"
     }
 
     /**
-     * @see java.lang.String.hashCode
+     * Source type and identity.
      */
-    override fun hashCode(): Int {
-        var h = cachedHash
-        if (h == 0) {
-            var result = size.hashCode() // size != 0
-            result = 31 * result + name.hashCode()
-            result = 31 * result + (file?.absolutePath?.hashCode() ?: 0)
-            result = 31 * result + styles.contentHashCode()
-            h = result
-            cachedHash = h
-        }
-        return h
+    sealed interface Source {
+        /**
+         * Only for default constructor.
+         */
+        @ConsistentCopyVisibility
+        data class Unspecified internal constructor(val instant: Instant) : Source
+
+        /**
+         * Loaded via AWT system font lookup with name.
+         */
+        data class System(val name: String) : Source
+
+        /**
+         * Loaded from [path].
+         */
+        data class LocalFile(val path: File) : Source
+
+        /**
+         * Loaded from in-memory content with hash [sha256].
+         */
+        data class InMemory(val sha256: ByteString) : Source
     }
 
 }

@@ -23,10 +23,11 @@ import net.ccbluex.liquidbounce.integration.theme.component.HudComponentManager
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.utils.client.asPlainText
-import net.ccbluex.liquidbounce.utils.client.asText
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.minecraft.client.gui.GuiGraphics
+import net.ccbluex.liquidbounce.utils.render.Alignment
+import net.ccbluex.liquidbounce.utils.text.asPlainText
+import net.ccbluex.liquidbounce.utils.text.asText
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.util.ARGB
@@ -68,10 +69,10 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
     override fun init() {
         super.init()
 
-        val buttonWidth = 100
+        val spacing = 10
+        val buttonWidth = minOf(100, (width - 20 - spacing * 3) / 4)
         val buttonHeight = 20
         val buttonY = height - 30
-        val spacing = 10
 
         // Calculate button positions
         val totalWidth = buttonWidth * 4 + spacing * 3
@@ -80,7 +81,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         // Toggle button
         addRenderableWidget(
             Button.builder("Toggle".asPlainText()) {
-                val components = HudComponentManager.components
+                val components = HudComponentManager.nativeComponents
                 if (selectedIndex >= 0 && selectedIndex < components.size) {
                     val component = components[selectedIndex]
                     component.enabled = !component.enabled
@@ -99,13 +100,15 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         // Move Up button (vertical offset)
         addRenderableWidget(
             Button.builder("Move Up".asPlainText()) {
-                val components = HudComponentManager.components
+                val components = HudComponentManager.nativeComponents
                 if (selectedIndex >= 0 && selectedIndex < components.size) {
                     val component = components[selectedIndex]
-                    val currentOffset = component.alignment.verticalOffset
-                    val newOffset = currentOffset - OFFSET_STEP
-                    // Note: verticalOffset is a delegated property, we modify via the alignment's inner value
-                    statusMessage = "Offset: $newOffset (use ClickGUI to adjust)"
+                    with(component.alignment) {
+                        val step = if (verticalAlignment == Alignment.ScreenAxisY.BOTTOM) -OFFSET_STEP else OFFSET_STEP
+                        val offset = (verticalOffset - step).coerceIn(-1000, 1000)
+                        setFrom(Alignment(horizontalAlignment, horizontalOffset, verticalAlignment, offset))
+                        statusMessage = "Offset: $offset"
+                    }
                     statusColor = COLOR_CYAN
                     HudComponentManager.updateComponents()
                 } else {
@@ -119,12 +122,15 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         // Move Down button (vertical offset)
         addRenderableWidget(
             Button.builder("Move Down".asPlainText()) {
-                val components = HudComponentManager.components
+                val components = HudComponentManager.nativeComponents
                 if (selectedIndex >= 0 && selectedIndex < components.size) {
                     val component = components[selectedIndex]
-                    val currentOffset = component.alignment.verticalOffset
-                    val newOffset = currentOffset + OFFSET_STEP
-                    statusMessage = "Offset: $newOffset (use ClickGUI to adjust)"
+                    with(component.alignment) {
+                        val step = if (verticalAlignment == Alignment.ScreenAxisY.BOTTOM) -OFFSET_STEP else OFFSET_STEP
+                        val offset = (verticalOffset + step).coerceIn(-1000, 1000)
+                        setFrom(Alignment(horizontalAlignment, horizontalOffset, verticalAlignment, offset))
+                        statusMessage = "Offset: $offset"
+                    }
                     statusColor = COLOR_CYAN
                     HudComponentManager.updateComponents()
                 } else {
@@ -143,7 +149,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         )
     }
 
-    override fun render(context: GuiGraphics, mouseX: Int, mouseY: Int, delta: Float) {
+    override fun extractRenderState(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
         // Background
         context.fill(0, 0, width, height, ARGB.color(200, 35, 25, 45))
 
@@ -151,7 +157,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         drawText(context, "HUD Customize", width / 2f - getTextWidth("HUD Customize") / 2, 10f, COLOR_CYAN)
 
         // Component count
-        val countText = "Components: ${HudComponentManager.components.size}"
+        val countText = "Components: ${HudComponentManager.nativeComponents.size}"
         drawText(context, countText, width / 2f - getTextWidth(countText) / 2, 25f, COLOR_GRAY)
 
         // Instructions
@@ -166,10 +172,10 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
             drawText(context, statusMessage, width / 2f - getTextWidth(statusMessage) / 2, height - 55f, statusColor)
         }
 
-        super.render(context, mouseX, mouseY, delta)
+        super.extractRenderState(context, mouseX, mouseY, delta)
     }
 
-    private fun renderComponentList(context: GuiGraphics, mouseX: Int, mouseY: Int) {
+    private fun renderComponentList(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
         val listX = LIST_PADDING
         val listWidth = width - LIST_PADDING * 2
         val listHeight = height - LIST_TOP - 70
@@ -187,7 +193,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         // Enable scissor for clipping
         context.enableScissor(listX + 1, LIST_TOP + 1, listX + listWidth - 1, listBottom - 1)
 
-        val components = HudComponentManager.components
+        val components = HudComponentManager.nativeComponents
         var yPos = LIST_TOP + 2 - scrollOffset
 
         for ((index, component) in components.withIndex()) {
@@ -213,7 +219,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         }
     }
 
-    private fun renderComponentRow(context: GuiGraphics, component: HudComponent, index: Int, x: Int, y: Int, w: Int, mouseX: Int, mouseY: Int) {
+    private fun renderComponentRow(context: GuiGraphicsExtractor, component: HudComponent, index: Int, x: Int, y: Int, w: Int, mouseX: Int, mouseY: Int) {
         val isHovered = mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + COMPONENT_ROW_HEIGHT
         val isSelected = index == selectedIndex
         val isEnabled = component.enabled
@@ -244,8 +250,8 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         drawText(context, typeText, x + w - getTextWidth(typeText) - 8, y + 3f, typeColor)
 
         // Alignment info
-        val hAlign = component.alignment.horizontalAlignment.choiceName
-        val vAlign = component.alignment.verticalAlignment.choiceName
+        val hAlign = component.alignment.horizontalAlignment.tag
+        val vAlign = component.alignment.verticalAlignment.tag
         val hOff = component.alignment.horizontalOffset
         val vOff = component.alignment.verticalOffset
         val alignmentText = "Pos: $hAlign ($hOff), $vAlign ($vOff)"
@@ -268,21 +274,12 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
         }
     }
 
-    private fun drawText(context: GuiGraphics, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
-        val processedText = fontRenderer.process(text.asText(), color)
-        with(context) {
-            fontRenderer.draw(processedText) {
-                this.x = x
-                this.y = y
-                this.scale = fontScale
-                this.shadow = shadow
-            }
-        }
+    private fun drawText(context: GuiGraphicsExtractor, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
+        fontRenderer.draw(context, text.asText(), x, y, color = color, shadow = shadow, scale = fontScale)
     }
 
     private fun getTextWidth(text: String): Float {
-        val processedText = fontRenderer.process(text.asText(), COLOR_WHITE)
-        return fontRenderer.getStringWidth(processedText, shadow = true) * fontScale
+        return fontRenderer.getStringWidth(text.asText(), scale = fontScale, shadow = true)
     }
 
     override fun mouseClicked(click: net.minecraft.client.input.MouseButtonEvent, doubled: Boolean): Boolean {
@@ -295,7 +292,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
 
         // Check if clicked in component list
         if (mouseX >= listX && mouseX < listX + listWidth && mouseY >= LIST_TOP && mouseY < listBottom) {
-            val components = HudComponentManager.components
+            val components = HudComponentManager.nativeComponents
             var yPos = LIST_TOP + 2 - scrollOffset
 
             for ((index, component) in components.withIndex()) {
@@ -321,7 +318,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
 
     override fun mouseScrolled(mouseX: Double, mouseY: Double, horizontal: Double, vertical: Double): Boolean {
         val listHeight = height - LIST_TOP - 70
-        val totalHeight = HudComponentManager.components.size * COMPONENT_ROW_HEIGHT
+        val totalHeight = HudComponentManager.nativeComponents.size * COMPONENT_ROW_HEIGHT
 
         if (totalHeight > listHeight) {
             val maxScroll = totalHeight - listHeight
@@ -333,7 +330,7 @@ class NativeCustomizeScreen(private val parent: Screen?) : Screen("HUD Customize
     }
 
     override fun onClose() {
-        mc.setScreen(parent)
+        mc.gui.setScreen(parent)
     }
 
     override fun isPauseScreen() = true

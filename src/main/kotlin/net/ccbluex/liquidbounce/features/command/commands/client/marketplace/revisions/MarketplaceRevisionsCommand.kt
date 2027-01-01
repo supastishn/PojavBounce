@@ -18,18 +18,14 @@
  */
 package net.ccbluex.liquidbounce.features.command.commands.client.marketplace.revisions
 
-import net.ccbluex.liquidbounce.features.command.Command
-import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
+import net.ccbluex.liquidbounce.features.command.brigadier.CmdLiteralScope
 
-/**
- * Manage marketplace item revisions
- */
-object MarketplaceRevisionsCommand : Command.Factory {
+object MarketplaceRevisionsCommand {
 
-    override fun createCommand() = CommandBuilder.begin("revisions")
-        .hub()
-        .subcommand(MarketplaceListRevisionsCommand)
-        // Uploading revision is disabled until proven stable
-        // .subcommand(UploadRevisionCommand)
-        .build()
+    fun CmdLiteralScope.revisions() {
+        literal("revisions") {
+            with(MarketplaceListRevisionsCommand) { revisionsList() }
+        }
+    }
+
 }

@@ -20,7 +20,8 @@
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.client;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
-import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.ccbluex.liquidbounce.additions.MouseHandlerAddition;
@@ -53,38 +54,52 @@ public abstract class MixinMouseHandler implements MouseHandlerAddition {
     private double ypos;
 
     @Unique
+    private boolean liquidbounce$leftButtonPressed;
+
+    @Unique
     @Override
     public void liquidbounce$setPosition(double x, double y) {
         this.xpos = x;
         this.ypos = y;
-        InputConstants.grabOrReleaseMouse(this.minecraft.getWindow(), InputConstants.CURSOR_NORMAL, this.xpos, this.ypos);
+        InputConstants.releaseMouse(this.minecraft.getWindow(), this.xpos, this.ypos);
+    }
+
+    @Unique
+    @Override
+    public boolean liquidbounce$isLeftButtonPressed() {
+        return this.liquidbounce$leftButtonPressed;
     }
 
     /**
      * Hook mouse button event
      */
-    @Inject(method = "onButton", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;getOverlay()Lnet/minecraft/client/gui/screens/Overlay;", shift = At.Shift.BEFORE, ordinal = 0))
+    @Inject(method = "onButton", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/Gui;overlay()Lnet/minecraft/client/gui/screens/Overlay;", shift = At.Shift.BEFORE, ordinal = 0))
     private void hookMouseButton(long window, MouseButtonInfo input, int action, CallbackInfo ci) {
         final var button = input.button();
+        if (button == InputConstants.MOUSE_BUTTON_LEFT) {
+            this.liquidbounce$leftButtonPressed = action == InputConstants.PRESS;
+        }
         EventManager.INSTANCE.callEvent(new MouseButtonEvent(
                 InputConstants.Type.MOUSE.getOrCreate(button),
                 button,
                 action,
                 input.modifiers(),
-                this.minecraft.screen
+                this.minecraft.gui.screen()
         ));
     }
 
     /**
      * Hook mouse scroll event
      */
-    @Inject(method = "onScroll", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;getOverlay()Lnet/minecraft/client/gui/screens/Overlay;", shift = At.Shift.BEFORE, ordinal = 0))
+    @Inject(method = "onScroll", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/Gui;overlay()Lnet/minecraft/client/gui/screens/Overlay;", shift = At.Shift.BEFORE, ordinal = 0), cancellable = true)
     private void hookMouseScroll(long window, double horizontal, double vertical, CallbackInfo callbackInfo) {
-        EventManager.INSTANCE.callEvent(new MouseScrollEvent(horizontal, vertical));
+        if (EventManager.INSTANCE.callEvent(new MouseScrollEvent(horizontal, vertical)).isCancelled()) {
+            callbackInfo.cancel();
+        }
     }
 
     @Inject(method = "onScroll", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;isSpectator()Z", shift = At.Shift.BEFORE), cancellable = true)
-    private void hookMouseScroll(long window, double horizontal, double vertical, CallbackInfo ci, @Local(ordinal = 0) int i) {
+    private void hookMouseScroll(long window, double horizontal, double vertical, CallbackInfo ci, @Local(name = "wheel") int i) {
         if (EventManager.INSTANCE.callEvent(new MouseScrollInHotbarEvent(i)).isCancelled()) {
             ci.cancel();
         }
@@ -94,8 +109,8 @@ public abstract class MixinMouseHandler implements MouseHandlerAddition {
      * Hook mouse cursor event
      */
     @Inject(method = "onMove", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;isWindowActive()Z", shift = At.Shift.BEFORE, ordinal = 0))
-    private void hookCursorPos(long window, double x, double y, CallbackInfo callbackInfo) {
-        EventManager.INSTANCE.callEvent(new MouseCursorEvent(x, y));
+    private void hookCursorPos(long handle, double xpos, double ypos, double xrel, double yrel, CallbackInfo ci) {
+        EventManager.INSTANCE.callEvent(new MouseCursorEvent(xpos, ypos));
     }
 
     @ModifyExpressionValue(method = "turnPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/CameraType;isFirstPerson()Z"))
@@ -108,16 +123,14 @@ public abstract class MixinMouseHandler implements MouseHandlerAddition {
         return original || ModuleZoom.INSTANCE.getRunning();
     }
 
-    @WrapWithCondition(method = "turnPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;turn(DD)V"), require = 1, allow = 1)
-    private boolean modifyMouseRotationInput(LocalPlayer instance, double cursorDeltaX, double cursorDeltaY) {
+    @WrapOperation(method = "turnPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;turn(DD)V"), require = 1, allow = 1)
+    private void modifyMouseRotationInput(LocalPlayer instance, double cursorDeltaX, double cursorDeltaY, Operation<Void> original) {
         final MouseRotationEvent event = new MouseRotationEvent(cursorDeltaX, cursorDeltaY);
         EventManager.INSTANCE.callEvent(event);
-        if (event.isCancelled()) {
-            return false;
-        }
 
-        instance.turn(event.getCursorDeltaX(), event.getCursorDeltaY());
-        return false;
+        if (!event.isCancelled()) {
+            original.call(instance, event.getCursorDeltaX(), event.getCursorDeltaY());
+        }
     }
 
 }

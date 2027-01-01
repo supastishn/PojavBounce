@@ -1,6 +1,5 @@
 <script lang="ts">
     import {slide} from "svelte/transition";
-    import {quintOut} from "svelte/easing";
     import {createEventDispatcher} from "svelte";
     import GenericSelect from "./GenericSelect.svelte";
 
@@ -26,13 +25,12 @@
     <svelte:fragment slot="options">
         {#each options as o}
             <div on:click={() => handleOptionClick(o)} class="option" class:active={o === value}
-                 transition:slide|global={{ duration: 200, easing: quintOut }}>{o}</div>
+                 transition:slide|global={{ duration: 140 }}>{o}</div>
         {/each}
     </svelte:fragment>
 </GenericSelect>
 
 <style lang="scss">
-  @use "../../../../../colors.scss" as *;
 
   .title {
     font-weight: 600;
@@ -40,17 +38,17 @@
 
   .option {
     font-weight: 500;
-    color: $menu-text-dimmed-color;
+    color: var(--menu-text-dimmed-color);
     font-size: 20px;
     padding: 15px 20px;
     transition: ease color .2s;
 
     &:hover {
-      color: $menu-text-color;
+      color: var(--menu-text-color);
     }
 
     &.active {
-      color: $accent-color;
+      color: var(--accent-color);
     }
   }
 </style>

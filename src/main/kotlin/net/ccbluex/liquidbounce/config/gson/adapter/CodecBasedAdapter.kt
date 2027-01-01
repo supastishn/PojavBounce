@@ -30,7 +30,7 @@ import com.mojang.serialization.Codec
 import com.mojang.serialization.DataResult
 import com.mojang.serialization.JsonOps
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.ccbluex.liquidbounce.utils.client.translated
+import net.ccbluex.liquidbounce.utils.text.sanitizeForSerialization
 import net.minecraft.core.RegistryAccess
 import net.minecraft.core.component.DataComponentPatch
 import net.minecraft.network.chat.Component
@@ -40,7 +40,7 @@ import java.lang.reflect.Type
 /**
  * [Fabric Documentation](https://docs.fabricmc.net/1.21/develop/codecs)
  */
-class CodecBasedAdapter<T>(private val codec: Codec<T>) : JsonSerializer<T>, JsonDeserializer<T> {
+class CodecBasedAdapter<T : Any>(private val codec: Codec<T>) : JsonSerializer<T>, JsonDeserializer<T> {
 
     private val jsonOps
         get() = (mc.level?.registryAccess() ?: RegistryAccess.EMPTY).createSerializationContext(JsonOps.INSTANCE)
@@ -72,14 +72,13 @@ class CodecBasedAdapter<T>(private val codec: Codec<T>) : JsonSerializer<T>, Jso
     companion object {
         /** For ItemStack */
         @JvmField
-        val COMPONENT_CHANGES = CodecBasedAdapter(DataComponentPatch.CODEC)
+        val DATA_COMPONENT_PATCH = CodecBasedAdapter(DataComponentPatch.CODEC)
+
+        private val COMPONENT = CodecBasedAdapter(ComponentSerialization.CODEC)
 
         @JvmField
-        val TEXT = CodecBasedAdapter(ComponentSerialization.CODEC)
-
-        @JvmField
-        val PROCESSED_TEXT = JsonSerializer<Component> { src, t, ctx ->
-            src?.translated()?.let { TEXT.serialize(it, t, ctx) } ?: JsonNull.INSTANCE
+        val SANITIZED_COMPONENT = JsonSerializer<Component> { src, t, ctx ->
+            src?.sanitizeForSerialization()?.let { COMPONENT.serialize(it, t, ctx) } ?: JsonNull.INSTANCE
         }
     }
 

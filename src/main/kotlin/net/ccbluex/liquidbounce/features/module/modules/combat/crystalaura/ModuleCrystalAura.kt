@@ -18,7 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura
 
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.place
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.post.CrystalPostAttackTracker
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.post.SubmoduleSetDead
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.trigger.CrystalAuraTriggerer
+import net.ccbluex.liquidbounce.utils.aiming.CrosshairRotationMode
 import net.ccbluex.liquidbounce.utils.aiming.NoRotationMode
 import net.ccbluex.liquidbounce.utils.aiming.NormalRotationMode
 import net.ccbluex.liquidbounce.utils.client.FloatValueProvider
@@ -51,10 +52,10 @@ object ModuleCrystalAura : ClientModule(
 ) {
 
     val targetTracker = tree(TargetTracker(
-        rangeValue =  FloatValueProvider("Range", 4.5f, 1f..12f)
+        rangeValue = FloatValueProvider("Range", 4.5f, 1f..12f)
     ))
 
-    object PredictFeature : Configurable("Predict") {
+    object PredictFeature : ValueGroup("Predict") {
         init {
             treeAll(SelfPredict, TargetPredict)
         }
@@ -77,12 +78,16 @@ object ModuleCrystalAura : ClientModule(
         tree(TargetRenderer(this, targetTracker))
     }
 
-    val rotationMode = choices(this, "RotationMode") {
+    val rotationMode = modes(this, "RotationMode") {
         arrayOf(
             NormalRotationMode(it, this, Priority.IMPORTANT_FOR_USAGE_2, true),
-            NoRotationMode(it, this)
+            NoRotationMode(it, this),
+            CrosshairRotationMode(it, this)
         )
     }
+
+    val isCrosshairOnly
+        get() = rotationMode.activeMode is CrosshairRotationMode
 
     override fun onDisabled() {
         CrystalAuraTriggerer.terminateRunningTasks()

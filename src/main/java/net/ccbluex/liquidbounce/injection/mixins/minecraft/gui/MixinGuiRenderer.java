@@ -19,82 +19,117 @@
 
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.gui;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
-import com.mojang.blaze3d.buffers.GpuBuffer;
-import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import net.ccbluex.liquidbounce.render.engine.BlurEffectRenderer;
+import net.ccbluex.liquidbounce.render.gui.GuiCircleLutAtlas;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.render.GuiRenderer;
+import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.RenderPipelines;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalDouble;
+
+@NullMarked
 @Mixin(GuiRenderer.class)
 public abstract class MixinGuiRenderer {
 
-    /*
-     * Copyright (c) 2016, 2017, 2018, 2019 FabricMC
-     *
-     * Licensed under the Apache License, Version 2.0 (the "License");
-     * you may not use this file except in compliance with the License.
-     * You may obtain a copy of the License at
-     *
-     *     http://www.apache.org/licenses/LICENSE-2.0
-     *
-     * Unless required by applicable law or agreed to in writing, software
-     * distributed under the License is distributed on an "AS IS" BASIS,
-     * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-     * See the License for the specific language governing permissions and
-     * limitations under the License.
-     *
-     * https://github.com/FabricMC/fabric/blob/320674d1c713640a2e71834c1e3eb379e80a49fb/fabric-rendering-v1/src/client/java/net/fabricmc/fabric/mixin/client/rendering/GuiRendererMixin.java#L111-L128
-     */
-    @WrapOperation(
-        method = "executeDraw(Lnet/minecraft/client/gui/render/GuiRenderer$Draw;Lcom/mojang/blaze3d/systems/RenderPass;Lcom/mojang/blaze3d/buffers/GpuBuffer;Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;)V",
-        at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/RenderPass;setIndexBuffer(Lcom/mojang/blaze3d/buffers/GpuBuffer;Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;)V")
-    )
-    private void fixIndexBufferType(
-        RenderPass instance,
-        GpuBuffer gpuBuffer,
-        VertexFormat.IndexType indexType,
-        Operation<Void> original,
-        @Local(argsOnly = true) GuiRenderer.Draw draw
-    ) {
-        var pipeline = draw.pipeline();
-        if (pipeline.getVertexFormatMode() != VertexFormat.Mode.QUADS) {
-            var shapeIndexBuffer = RenderSystem.getSequentialBuffer(pipeline.getVertexFormatMode());
-            gpuBuffer = shapeIndexBuffer.getBuffer(draw.indexCount());
-            indexType = shapeIndexBuffer.type();
-        }
+    @Shadow
+    protected abstract void executeDraw(GuiRenderer.Draw draw, RenderPass renderPass);
 
-        original.call(instance, gpuBuffer, indexType);
+    @Unique
+    private final List<GuiRenderer.Draw> invertingDraws = new ArrayList<>();
+
+    @Unique
+    private @Nullable GpuBufferSlice invertingDrawTransforms;
+
+    @ModifyExpressionValue(method = "addElementToMesh", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/render/GuiRenderer;scissorChanged(Lnet/minecraft/client/gui/navigation/ScreenRectangle;Lnet/minecraft/client/gui/navigation/ScreenRectangle;)Z"))
+    private boolean uploadPrimitivesIndividually(boolean original, @Local(name = "pipeline") RenderPipeline pipeline) {
+        return original || pipeline.getPrimitiveTopology().connectedPrimitives;
     }
 
     @WrapOperation(
         method = "draw",
-        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;getMainRenderTarget()Lcom/mojang/blaze3d/pipeline/RenderTarget;")
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;mainRenderTarget()Lcom/mojang/blaze3d/pipeline/RenderTarget;")
     )
-    private RenderTarget injectBlurRenderTarget(Minecraft instance, Operation<RenderTarget> original) {
+    private RenderTarget injectBlurRenderTarget(GameRenderer instance, Operation<RenderTarget> original) {
         BlurEffectRenderer blurEffectRenderer = BlurEffectRenderer.INSTANCE;
         if (blurEffectRenderer.shouldDrawBlur()) {
             blurEffectRenderer.setDrawingHudFramebuffer(true);
-            return blurEffectRenderer.getOverlayFramebuffer();
+            return blurEffectRenderer.getOverlayRenderTargetHolder().initAndGet();
         }
         return original.call(instance);
+    }
+
+    /**
+     * The crosshair inverts the pixels below it. On the blur overlay these are transparent,
+     * so it would always come out white; draw it onto the main target after the overlay instead.
+     */
+    @WrapOperation(
+        method = "executeDrawRange",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/render/GuiRenderer;executeDraw(Lnet/minecraft/client/gui/render/GuiRenderer$Draw;Lcom/mojang/renderpearl/api/commands/RenderPass;)V")
+    )
+    private void deferInvertingDraws(GuiRenderer instance, GuiRenderer.Draw draw, RenderPass renderPass,
+                                     Operation<Void> original,
+                                     @Local(argsOnly = true) GpuBufferSlice dynamicTransforms) {
+        if (BlurEffectRenderer.INSTANCE.isDrawingHudFramebuffer() && draw.pipeline() == RenderPipelines.CROSSHAIR) {
+            invertingDraws.add(draw);
+            invertingDrawTransforms = dynamicTransforms;
+            return;
+        }
+        original.call(instance, draw, renderPass);
     }
 
     @Inject(
         method = "draw", at = @At("RETURN")
     )
-    private void afterRenderBlurOverlay(GpuBufferSlice fogBuffer, CallbackInfo ci) {
+    private void afterRenderBlurOverlay(CallbackInfo ci) {
+        GuiCircleLutAtlas.INSTANCE.resetForNextDraw();
         BlurEffectRenderer.INSTANCE.blitBlurOverlay();
+        executeInvertingDraws();
+    }
+
+    @Unique
+    private void executeInvertingDraws() {
+        if (invertingDraws.isEmpty() || invertingDrawTransforms == null) {
+            return;
+        }
+
+        RenderTarget target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        try (RenderPass renderPass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
+            () -> "GUI inverting draws",
+            target.getColorTextureView(),
+            Optional.empty(),
+            target.hasDepth() ? target.getDepthTextureView() : null,
+            OptionalDouble.empty()
+        )) {
+            RenderSystem.bindDefaultUniforms(renderPass);
+            renderPass.setUniform("DynamicTransforms", invertingDrawTransforms);
+            for (GuiRenderer.Draw draw : invertingDraws) {
+                executeDraw(draw, renderPass);
+            }
+        }
+
+        invertingDraws.clear();
+        invertingDrawTransforms = null;
     }
 
 }

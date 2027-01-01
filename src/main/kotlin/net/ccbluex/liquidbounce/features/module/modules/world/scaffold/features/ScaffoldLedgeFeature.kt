@@ -18,24 +18,24 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world.scaffold.features
 
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTarget
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.entity.isCloseToEdge
-import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import kotlin.math.max
 
+@JvmRecord
 data class LedgeAction(
     val jump: Boolean = false,
     val sneakTime: Int = 0,
     val stopInput: Boolean = false,
-    val stepBack: Boolean = false
+    val stepBack: Boolean = false,
 ) {
     companion object {
         @JvmField
-        val NO_LEDGE = LedgeAction(jump = false, sneakTime = 0, stopInput = false)
+        val NO_LEDGE = LedgeAction(jump = false, sneakTime = 0, stopInput = false, stepBack = false)
     }
 
 }
@@ -45,10 +45,10 @@ fun ledge(
     rotation: Rotation,
     extension: ScaffoldLedgeExtension? = null
 ): LedgeAction {
-    if (player.isCloseToEdge(DirectionalInput(player.input))) {
-        val ticks = ModuleScaffold.ScaffoldRotationConfigurable.calculateTicks(rotation)
+    if (player.isCloseToEdge()) {
+        val ticks = ModuleScaffold.ScaffoldRotationValueGroup.calculateTicks(rotation)
 
-        ModuleDebug.debugParameter(ModuleScaffold, "TicksUntilDestination", ticks)
+        ModuleScaffold.debugParameter("TicksUntilDestination") { ticks }
 
         val isLowOnBlocks = ModuleScaffold.blockCount <= 0
         val isNotReady = ticks >= 1
@@ -64,7 +64,7 @@ fun ledge(
     ) ?: LedgeAction.NO_LEDGE
 }
 
-interface ScaffoldLedgeExtension {
+fun interface ScaffoldLedgeExtension {
     fun ledge(
         target: BlockPlacementTarget?,
         rotation: Rotation

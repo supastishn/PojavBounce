@@ -19,15 +19,16 @@
 
 package net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl
 
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.utils.aiming.aim.AimGoal
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.FactorAngleSmooth
 import net.ccbluex.liquidbounce.utils.kotlin.random
+import net.minecraft.world.phys.Vec2
 import kotlin.math.exp
 
 @Deprecated("Interpolation mode combines Sigmoid and Bezier interpolation", ReplaceWith("InterpolationAngleSmooth"))
-class SigmoidAngleSmooth(parent: ChoiceConfigurable<*>) : FactorAngleSmooth("Sigmoid", parent) {
+class SigmoidAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Sigmoid", parent) {
 
     private val horizontalTurnSpeed by floatRange("HorizontalTurnSpeed", 180f..180f,
         0.0f..180f)
@@ -44,13 +45,13 @@ class SigmoidAngleSmooth(parent: ChoiceConfigurable<*>) : FactorAngleSmooth("Sig
      * @param targetRotation The target rotation
      */
     override fun calculateFactors(
-        rotationTarget: RotationTarget?,
+        goal: AimGoal?,
         currentRotation: Rotation,
         targetRotation: Rotation
-    ): Pair<Float, Float> {
-        val rotationDifference = currentRotation.angleTo(targetRotation)
+    ): Vec2 {
+        val rotationDifference = currentRotation.rotationDeltaLengthTo(targetRotation).coerceAtMost(180f)
 
-        val (horizontalTurnSpeed, verticalTurnSpeed) = if (rotationTarget != null) {
+        val (horizontalTurnSpeed, verticalTurnSpeed) = if (goal != null) {
             horizontalTurnSpeed.random() to verticalTurnSpeed.random()
         } else {
             // Slowest turn speed, so we can calculate the slowest turn speed
@@ -60,7 +61,7 @@ class SigmoidAngleSmooth(parent: ChoiceConfigurable<*>) : FactorAngleSmooth("Sig
         val horizontalFactor = computeFactor(rotationDifference, horizontalTurnSpeed)
         val verticalFactor = computeFactor(rotationDifference, verticalTurnSpeed)
 
-        return horizontalFactor to verticalFactor
+        return Vec2(horizontalFactor, verticalFactor)
     }
 
     private fun computeFactor(rotationDifference: Float, turnSpeed: Float): Float {
@@ -68,9 +69,7 @@ class SigmoidAngleSmooth(parent: ChoiceConfigurable<*>) : FactorAngleSmooth("Sig
         val sigmoid = 1 / (1 + exp((-steepness * (scaledDifference - midpoint)).toDouble()))
         val interpolatedSpeed = sigmoid * turnSpeed
 
-        return interpolatedSpeed.toFloat()
-            .coerceAtLeast(0f)
-            .coerceAtMost(180f)
+        return interpolatedSpeed.toFloat().coerceIn(0f, 180f)
     }
 
 }

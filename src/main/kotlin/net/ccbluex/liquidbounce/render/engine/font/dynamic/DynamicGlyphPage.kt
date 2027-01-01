@@ -19,28 +19,27 @@
 
 package net.ccbluex.liquidbounce.render.engine.font.dynamic
 
-import com.mojang.blaze3d.platform.NativeImage
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
-import it.unimi.dsi.fastutil.objects.ObjectArrayList
-import net.ccbluex.liquidbounce.render.engine.font.AtlasSliceHandle
-import net.ccbluex.liquidbounce.render.engine.font.DynamicAtlasAllocator
+import it.unimi.dsi.fastutil.ints.IntArrays
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet
 import net.ccbluex.liquidbounce.render.engine.font.FontGlyph
-import net.ccbluex.liquidbounce.render.engine.font.GlyphIdentifier
+import net.ccbluex.liquidbounce.render.engine.font.GlyphAtlasTexture
 import net.ccbluex.liquidbounce.render.engine.font.GlyphPage
 import net.ccbluex.liquidbounce.render.engine.font.GlyphPage.Companion
-import net.ccbluex.liquidbounce.render.engine.font.GlyphRenderInfo
-import net.ccbluex.liquidbounce.utils.render.asTexture
-import net.ccbluex.liquidbounce.utils.render.toNativeImage
+import net.ccbluex.liquidbounce.render.engine.font.RasterizedGlyph
+import net.ccbluex.liquidbounce.render.engine.font.toLuminanceNativeImage
 import java.awt.Dimension
-import java.awt.Point
-import java.awt.image.BufferedImage
 import kotlin.math.min
 
 class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight: Int) : GlyphPage() {
     private val image = createBufferedImageWithDimensions(atlasSize)
-    override val texture = image.toNativeImage().asTexture { "DynamicGlyphPage ${atlasSize.width}x${atlasSize.height}" }
-    private val glyphMap = Long2ObjectOpenHashMap<Pair<GlyphRenderInfo, AtlasSliceHandle>>()
-    val dirty = ArrayList<GlyphRenderInfo>()
+    override val texture = GlyphAtlasTexture(
+        label = { "DynamicGlyphPage ${atlasSize.width}x${atlasSize.height}" },
+        pixels = image.toLuminanceNativeImage(),
+        retainPixels = true,
+    )
+    private val glyphMap = Object2ObjectOpenHashMap<FontGlyph, Pair<RasterizedGlyph, AtlasSliceHandle>>()
+    private var copyScratchBuffer = IntArrays.EMPTY_ARRAY
 
     private val allocator = DynamicAtlasAllocator(
         atlasSize,
@@ -48,8 +47,8 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
         Dimension(fontHeight / 3, fontHeight / 3)
     )
 
-    fun getGlyph(char: Char, style: Int): GlyphRenderInfo? {
-        return glyphMap[GlyphIdentifier.asLong(char, style)]?.first
+    fun getGlyph(fontGlyph: FontGlyph): RasterizedGlyph? {
+        return glyphMap[fontGlyph]?.first
     }
 
     /**
@@ -57,108 +56,74 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
      *
      * @return A list of characters that could not be added
      */
-    fun tryAdd(c: Iterable<FontGlyph>): List<FontGlyph> {
-        val failed = ObjectArrayList<FontGlyph>()
+    fun tryAdd(glyphs: Iterable<FontGlyph>): Set<FontGlyph> {
+        val failed = ObjectOpenHashSet<FontGlyph>()
 
-        val changesToDo = c
-            .filter { glyphId -> !glyphMap.containsKey(GlyphIdentifier.asLong(glyphId)) }
-            .sortedByDescending { glyphId ->
-                val dims = glyphId.font.awtFont.createGlyphVector(fontRendererContext, glyphId.codepoint.toString())
-
-                val bounds2D = dims.getGlyphMetrics(0).bounds2D
-
-                bounds2D.width * bounds2D.height
-            }
-            .mapNotNull { glyphId ->
-                val placementPlan = planCharacterPlacement(glyphId)
-
-                if (placementPlan != null) {
-                    placementPlan
-                } else {
-                    failed.add(glyphId)
-
+        val changesToDo = glyphs
+            .filter { glyphId -> !glyphMap.containsKey(glyphId) }
+            .mapNotNull { fontGlyph ->
+                createPendingGlyph(fontGlyph) ?: run {
+                    failed.add(fontGlyph)
                     null
                 }
+            }
+            .sortedByDescending { pendingGlyph ->
+                pendingGlyph.glyphMetrics.bounds2D.run { width * height }
+            }
+            .mapNotNull { pendingGlyph ->
+                val atlasAllocation = allocator.allocate(pendingGlyph.atlasDimension)
+                if (atlasAllocation == null) {
+                    failed.add(pendingGlyph.fontGlyph)
+                    return@mapNotNull null
+                }
+
+                pendingGlyph.atlasLocation = atlasAllocation.pos
+                pendingGlyph to atlasAllocation
             }
 
         // Render the characters to the image
         renderGlyphs(this.image, changesToDo.map { it.first })
 
-        changesToDo.forEach { (generationInfo, slice) ->
-            val glyph = createGlyphFromGenerationInfo(generationInfo, atlasSize)
+        changesToDo.forEach { (pendingGlyph, slice) ->
+            val glyph = createRasterizedGlyph(pendingGlyph, atlasSize)
 
-            glyphMap.put(GlyphIdentifier.asLong(generationInfo.fontGlyph), glyph to slice)
+            glyphMap[pendingGlyph.fontGlyph] = glyph to slice
 
-            updateNativeTexture(generationInfo, glyph)
+            updateNativeTexture(pendingGlyph)
         }
 
         return failed
     }
 
-    fun free(ch: Char, style: Int): GlyphRenderInfo? {
-        val (renderInfo, sliceHandle) = this.glyphMap.remove(GlyphIdentifier.asLong(ch, style)) ?: return null
+    fun free(glyph: FontGlyph): RasterizedGlyph? {
+        val (renderInfo, sliceHandle) = this.glyphMap.remove(glyph) ?: return null
 
+        // font_mask.frag reads a few texels past a slot, so the next glyph placed nearby must not find this one
+        renderInfo.atlasLocation?.pixelBoundingBox?.let { slot ->
+            texture.clearPixels(slot.xMin.toInt(), slot.yMin.toInt(), slot.width.toInt(), slot.height.toInt())
+        }
         this.allocator.free(sliceHandle)
 
         return renderInfo
     }
 
-    /**
-     * Clears the allocator and uses optimized characters with optimized allocation order to reduce the amount of
-     * fragmentation.
-     *
-     * @return Removed chars
-     */
-    fun optimizeAtlas(): List<Pair<GlyphIdentifier, GlyphRenderInfo>> {
-        // Free everything, create a new allocator and use max(largestFontGlyph.height, medianFontGlyphHeight) as
-        // minimal vertical slice height and the dimensions of the smallest character is minDimension.
-
-        TODO()
-    }
-
-    private fun updateNativeTexture(generationInfo: Companion.CharacterGenerationInfo, glyph: GlyphRenderInfo) {
-        copyImageSection(
-            fromImage = this.image,
-            toImage = texture.pixels!!,
-            fromLocation = generationInfo.atlasLocation,
-            toLocation = generationInfo.atlasLocation,
-            patchSize = generationInfo.atlasDimension
+    private fun updateNativeTexture(pending: Companion.PendingGlyph) {
+        val location = pending.atlasLocation
+        val dimension = pending.atlasDimension
+        copyScratchBuffer = texture.writeCoverage(
+            image = image,
+            x = location.x,
+            y = location.y,
+            width = dimension.width,
+            height = dimension.height,
+            scratchBuffer = copyScratchBuffer,
         )
-
-        this.dirty.add(glyph)
     }
-
-    private fun copyImageSection(
-        fromImage: BufferedImage,
-        toImage: NativeImage,
-        fromLocation: Point,
-        toLocation: Point,
-        patchSize: Dimension
-    ) {
-        for (i in 0 until patchSize.width) {
-            for (j in 0 until patchSize.height) {
-                val color = fromImage.getRGB(fromLocation.x + i, fromLocation.y + j)
-
-                toImage.setPixel(toLocation.x + i, toLocation.y + j, color)
-            }
-        }
-    }
-
-    private fun planCharacterPlacement(glyph: FontGlyph): Pair<Companion.CharacterGenerationInfo, AtlasSliceHandle>? {
-        val characterInfo = createCharacterCreationInfo(glyph) ?: return null
-        val atlasAllocation = allocator.allocate(characterInfo.atlasDimension) ?: return null
-
-        characterInfo.atlasLocation = atlasAllocation.pos
-
-        return characterInfo to atlasAllocation
-    }
-
 
     companion object {
-        @JvmStatic
-        private val atlasSize = min(2048, maxTextureSize.value)
-
-        @JvmField
-        val DEFAULT_ATLAS_SIZE = Dimension(atlasSize, atlasSize)
+        private val DEFAULT_ATLAS_SIZE by lazy(LazyThreadSafetyMode.NONE) {
+            val atlasSize = min(2048, maxTextureSize.value)
+            Dimension(atlasSize, atlasSize)
+        }
     }
 }

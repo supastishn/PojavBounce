@@ -18,62 +18,81 @@
  */
 package net.ccbluex.liquidbounce.utils.block.placer
 
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.EventListener
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.event.tickHandler
-import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.utils.aiming.NoRotationMode
 import net.ccbluex.liquidbounce.utils.aiming.NormalRotationMode
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.utils.facingEnemy
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBox
+import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.client.Chronometer
-import net.ccbluex.liquidbounce.utils.combat.attack
+import net.ccbluex.liquidbounce.utils.combat.attackEntity
 import net.ccbluex.liquidbounce.utils.entity.getExplosionDamageFromEntity
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.raytracing.isLookingAtEntity
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 
-class CrystalDestroyFeature(eventListener: EventListener, private val module: ClientModule) :
-    ToggleableConfigurable(eventListener, "DestroyCrystals", true) {
+class CrystalDestroyFeature(private val eventListener: EventListener) :
+    ToggleableValueGroup(eventListener, "DestroyCrystals", true) {
 
     private val range by float("Range", 4.5f, 1f..6f)
     private val wallRange by float("WallRange", 4.5f, 0f..6f)
     private val delay by int("Delay", 0, 0..1000, "ms")
-    private val swing by boolean("Swing", true)
+    private val swingMode by enumChoice("SwingMode", SwingMode.DO_NOT_HIDE)
 
-    private val rotationMode = choices(this, "RotationMode") {
-        arrayOf(NormalRotationMode(it, module, Priority.IMPORTANT_FOR_USAGE_3), NoRotationMode(it, module))
+    private val rotationMode = modes(this, "RotationMode") {
+        [
+            NormalRotationMode(it, eventListener, Priority.IMPORTANT_FOR_USAGE_3),
+            NoRotationMode(it, eventListener),
+        ]
     }
 
     private val chronometer = Chronometer()
 
     var currentTarget: EndCrystal? = null
-        set(value) {
-            if (value != field && value != null) {
-                raytraceBox(
-                    player.eyePosition,
-                    value.boundingBox,
-                    range = range.toDouble(),
-                    wallsRange = wallRange.toDouble(),
-                )?.let { field = value }
-            } else {
-                field = value
-            }
+        private set
+
+    /**
+     * Suggests [crystal] as the crystal to destroy. The candidate is only accepted when it is reachable
+     * and closer to the player's eye than the current target, so the choice does not depend on the order
+     * in which blocked positions happen to be visited.
+     */
+    fun suggestTarget(crystal: EndCrystal) {
+        val current = currentTarget
+        if (current === crystal) {
+            return
         }
 
-    val repeatable = tickHandler {
-        val target = currentTarget ?: return@tickHandler
+        if (current != null && current.distanceToSqr(player.eyePosition) <= crystal.distanceToSqr(player.eyePosition)) {
+            return
+        }
+
+        raytraceBox(
+            player.eyePosition,
+            crystal.boundingBox,
+            range = range.toDouble(),
+            wallsRange = wallRange.toDouble(),
+        )?.let { currentTarget = crystal }
+    }
+
+    fun clearTarget() {
+        currentTarget = null
+    }
+
+    val repeatable = handler<GameTickEvent> {
+        val target = currentTarget ?: return@handler
 
         if (!chronometer.hasElapsed(delay.toLong())) {
-            return@tickHandler
+            return@handler
         }
 
         if (wouldKill(target)) {
-            currentTarget = null
-            return@tickHandler
+            clearTarget()
+            return@handler
         }
 
         // find the best spot (and skip if no spot was found)
@@ -83,30 +102,30 @@ class CrystalDestroyFeature(eventListener: EventListener, private val module: Cl
                 target.boundingBox,
                 range = range.toDouble(),
                 wallsRange = wallRange.toDouble(),
-            ) ?: return@tickHandler
+            ) ?: return@handler
 
-        rotationMode.activeChoice.rotate(rotation, isFinished = {
-            facingEnemy(
+        rotationMode.activeMode.rotate(rotation, isFinished = {
+            isLookingAtEntity(
                 toEntity = target,
                 rotation = RotationManager.serverRotation,
                 range = range.toDouble(),
-                wallsRange = wallRange.toDouble()
-            )
+                throughWallsRange = wallRange.toDouble()
+            ) != null
         }, onFinished = {
             if (!chronometer.hasElapsed(delay.toLong())) {
                 return@rotate
             }
 
-            val target1 = currentTarget ?: return@rotate
+            val target = currentTarget ?: return@rotate
 
-            if (wouldKill(target1)) {
-                currentTarget = null
+            if (wouldKill(target)) {
+                clearTarget()
                 return@rotate
             }
 
-            target1.attack(swing)
+            attackEntity(target, swingMode)
             chronometer.reset()
-            currentTarget = null
+            clearTarget()
         })
     }
 
@@ -124,7 +143,7 @@ class CrystalDestroyFeature(eventListener: EventListener, private val module: Cl
 
         val packet = it.packet
         if (packet is ClientboundRemoveEntitiesPacket && target.id in packet.entityIds) {
-            currentTarget = null
+            clearTarget()
         }
     }
 
@@ -132,7 +151,7 @@ class CrystalDestroyFeature(eventListener: EventListener, private val module: Cl
      * This should be called when the module using this destroyer is disabled.
      */
     fun onDisable() {
-        currentTarget = null
+        clearTarget()
     }
 
 }

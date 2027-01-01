@@ -18,19 +18,18 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes
 
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.wouldDoCriticalHit
 import net.ccbluex.liquidbounce.utils.client.Timer
-import net.ccbluex.liquidbounce.utils.combat.findEnemy
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 
-object CriticalsTimer : Choice("Timer") {
+object CriticalsTimer : Mode("Timer") {
 
-    override val parent: ChoiceConfigurable<*>
+    override val parent: ModeValueGroup<*>
         get() = ModuleCriticals.modes
 
     private val speed by float("Speed", 0.8f, 0.1f..1.0f)
@@ -38,7 +37,7 @@ object CriticalsTimer : Choice("Timer") {
 
     @Suppress("unused")
     private val tickHandler = handler<GameTickEvent> {
-        world.findEnemy(0.0f..range) ?: return@handler
+        ModuleCriticals.customTargets.findEnemy(0.0f..range) ?: return@handler
 
         if (wouldDoCriticalHit(ignoreSprint = true)) {
             Timer.requestTimerSpeed(speed, Priority.IMPORTANT_FOR_USAGE_1, ModuleCriticals)

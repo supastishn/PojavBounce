@@ -20,19 +20,64 @@
 
 package net.ccbluex.liquidbounce.utils.kotlin
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.asCoroutineDispatcher
 import net.ccbluex.liquidbounce.utils.client.mc
+import net.minecraft.server.packs.resources.PreparableReloadListener
+import net.minecraft.util.Util
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
 import kotlin.reflect.KProperty
+import net.minecraft.util.Unit as MinecraftUnit
 
 inline operator fun <T> ThreadLocal<T>.getValue(receiver: Any?, property: KProperty<*>): T = get()
 
 inline operator fun <T> ThreadLocal<T>.setValue(receiver: Any?, property: KProperty<*>, value: T) = set(value)
 
-@JvmField
-val MinecraftDispatcher = mc.asCoroutineDispatcher()
+/**
+ * A [PreparableReloadListener] with a simplified async reload entry point.
+ *
+ * Minecraft's [reload] signature is verbose and its `preparationBarrier` is only meaningful
+ * while wired into the reload pipeline, so this interface additionally exposes a plain
+ * [reload] taking just the executor pair. The barrier-aware overload adapts it: it waits on
+ * [PreparableReloadListener.PreparationBarrier.wait] before delegating to the simplified one.
+ */
+interface SimpleReloadListener : PreparableReloadListener {
+    /**
+     * Reloads this listener asynchronously.
+     *
+     * @param taskExecutor executor for CPU/GPU preparation work (shader compile, ...)
+     * @param reloadExecutor executor for the final apply step that touches render-thread state
+     */
+    fun reload(
+        taskExecutor: Executor = Util.backgroundExecutor(),
+        reloadExecutor: Executor = mc,
+    ): CompletableFuture<Void>
 
-inline val Dispatchers.Minecraft get() = MinecraftDispatcher
+    override fun reload(
+        currentReload: PreparableReloadListener.SharedState,
+        taskExecutor: Executor,
+        preparationBarrier: PreparableReloadListener.PreparationBarrier,
+        reloadExecutor: Executor,
+    ): CompletableFuture<Void> {
+        // Unit.INSTANCE is a pure barrier signal: the returned future only completes once every
+        // listener's preparation phase has finished AND all preceding listeners in the reload
+        // chain have completed (SimpleReloadInstance chains listeners through the barrier).
+        return preparationBarrier.wait(MinecraftUnit.INSTANCE)
+            .thenCompose { this.reload(taskExecutor, reloadExecutor) }
+    }
 
-suspend inline fun Array<out Job>.joinAll() = forEach { it.join() }
+    /**
+     * A [SimpleReloadListener] that reloads its [children] in parallel and reports completion
+     * through [onFinished] once all of them have finished.
+     */
+    fun interface Sequenced : SimpleReloadListener {
+        fun children(): List<SimpleReloadListener>
+
+        fun onFinished(futures: List<*>) {}
+
+        override fun reload(taskExecutor: Executor, reloadExecutor: Executor): CompletableFuture<Void> {
+            return Util.sequence(children().map { it.reload(taskExecutor, reloadExecutor) })
+                .thenAccept(this::onFinished)
+        }
+    }
+}
+

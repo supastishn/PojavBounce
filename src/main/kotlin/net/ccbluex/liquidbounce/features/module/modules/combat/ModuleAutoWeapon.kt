@@ -19,32 +19,36 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
 import net.ccbluex.fastutil.enumSetOf
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon.autoMace
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon.autoShieldBreak
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon.onTarget
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.ModuleAutoBuff
 import net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.ItemCategorization
 import net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.items.WeaponItemFacet
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.isOlderThanOrEqual1_8
 import net.ccbluex.liquidbounce.utils.entity.hasCooldown
 import net.ccbluex.liquidbounce.utils.entity.wouldBlockHit
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.item.WeaponType
+import net.ccbluex.liquidbounce.utils.item.attackDamage
 import net.ccbluex.liquidbounce.utils.item.attackSpeed
+import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.item.isAxe
 import net.ccbluex.liquidbounce.utils.item.isConsumable
-import net.ccbluex.liquidbounce.utils.item.isSword
+import net.ccbluex.liquidbounce.utils.kotlin.matchesAny
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.MaceItem
+import net.minecraft.world.item.enchantment.Enchantments
 
 /**
  * AutoWeapon module
@@ -56,28 +60,23 @@ object ModuleAutoWeapon : ClientModule("AutoWeapon", ModuleCategories.COMBAT) {
     /**
      * The weapon type to prefer, which on 1.8 and 1.9+ versions is usually a sword,
      * due to the attack speed.
+     *
+     * If this [Set] is empty, do not prefer any weapon type.
+     * This is useful if you only want to make use of either [autoShieldBreak] or [autoMace].
      */
-    private val preferredWeapon by enumChoice("Preferred", WeaponType.SWORD)
+    private val preferredWeapon by multiEnumChoice("Preferred", WeaponType.SWORD)
+
+    private val priorityChoice by enumChoice("Priority", Priorities.DEFAULT)
+
+    private enum class Priorities(override val tag: String) : Tagged {
+        DEFAULT("Default"),
+        KNOCKBACK("Knockback"),
+        DAMAGE("Damage"),
+        ATTACK_SPEED("AttackSpeed")
+    }
 
     private val autoShieldBreak by boolean("AutoShieldBreak", true)
     private val autoMace by boolean("AutoMace", true)
-
-    @Suppress("unused")
-    private enum class WeaponType(
-        override val choiceName: String,
-        val filter: (WeaponItemFacet) -> Boolean
-    ): NamedChoice {
-        ANY("Any", { true }),
-        SWORD("Sword", { it.itemStack.isSword }),
-        AXE("Axe", { it.itemStack.isAxe }),
-        MACE("Mace", { it.itemStack.item is MaceItem }),
-
-        /**
-         * Do not prefer any weapon type. This is useful if you only
-         * want to make use of either [autoShieldBreak] or [autoMace].
-         */
-        NONE("None", { false });
-    }
 
     private val switchBack by int("SwitchBack", 20, 1..300, "ticks")
 
@@ -88,8 +87,8 @@ object ModuleAutoWeapon : ClientModule("AutoWeapon", ModuleCategories.COMBAT) {
 
     @Suppress("unused")
     private enum class ChangeOnAction(
-        override val choiceName: String
-    ): NamedChoice {
+        override val tag: String
+    ): Tagged {
         ON_ATTACK("OnAttack"),
         ON_TARGET("OnTarget")
     }
@@ -137,12 +136,12 @@ object ModuleAutoWeapon : ClientModule("AutoWeapon", ModuleCategories.COMBAT) {
 
     // https://minecraft.wiki/w/Mace#Falling
     private val canMaceSmash
-        get() = !isOlderThanOrEqual1_8 && MaceItem.canSmashAttack(player)
+        get() = (!isOlderThanOrEqual1_8 && MaceItem.canSmashAttack(player)) || ModuleMaceKill.enabled
 
     @Suppress("unused")
     private val attackHandler = handler<AttackEntityEvent> { event ->
         val entity = event.entity as? LivingEntity ?: return@handler
-        val weaponSlot = determineWeaponSlot(entity)?.hotbarSlot ?: return@handler
+        val weaponSlot = determineWeaponSlot(entity)?.inventorySlot ?: return@handler
 
         if (isBusy || ChangeOnAction.ON_ATTACK !in changeOnActions) {
             return@handler
@@ -171,10 +170,34 @@ object ModuleAutoWeapon : ClientModule("AutoWeapon", ModuleCategories.COMBAT) {
         determineWeaponSlot(entity)?.let { slot ->
             SilentHotbar.selectSlotSilently(
                 this,
-                slot.hotbarSlot,
+                slot.inventorySlot,
                 switchBack
             )
         }
+    }
+
+    override fun onDisabled() {
+        SilentHotbar.resetSlot(this)
+    }
+
+    private fun getBestDamageItem(): ItemStack? {
+        return Slots.Hotbar.stacks
+            .filter { !it.isEmpty && preferredWeapon.matchesAny(it) }
+            .maxByOrNull { it.attackDamage }
+    }
+
+    private fun getBestAttackSpeedItem(): ItemStack? {
+        return Slots.Hotbar.stacks
+            .filter { !it.isEmpty && preferredWeapon.matchesAny(it) }
+            .maxByOrNull { it.attackSpeed }
+    }
+
+    private fun getBestKnockbackItem(): ItemStack? {
+        return Slots.Hotbar.stacks
+            .filter { !it.isEmpty && preferredWeapon.matchesAny(it) }
+            .maxByOrNull { itemStack ->
+                itemStack.getEnchantment(Enchantments.KNOCKBACK)
+            }
     }
 
     private fun determineWeaponSlot(target: LivingEntity?, enforceShield: Boolean = false): HotbarItemSlot? {
@@ -185,13 +208,36 @@ object ModuleAutoWeapon : ClientModule("AutoWeapon", ModuleCategories.COMBAT) {
         val bestSlot = Slots.Hotbar
             .flatMap { slot -> itemCategorization.getItemFacets(slot).filterIsInstance<WeaponItemFacet>() }
             .filter { itemFacet ->
+                val itemStack = itemFacet.itemStack
+
+                
                 when {
                     // A mace's smash attack cannot be blocked by a shield
-                    requiresMace -> itemFacet.itemStack.item is MaceItem
+                    requiresMace -> WeaponType.MACE.test(itemStack)
+
                     // An axe will stun the target if it is blocking with a shield
-                    requiresShield -> itemFacet.itemStack.isAxe
+                    requiresShield -> WeaponType.AXE.test(itemStack)
+
+                    // All items
+                    priorityChoice == Priorities.KNOCKBACK -> {
+                        val bestKnockbackItem = getBestKnockbackItem()
+                        itemStack == bestKnockbackItem
+                    }
+
+                    // All items
+                    priorityChoice == Priorities.DAMAGE -> {
+                        val bestDamageItem = getBestDamageItem()
+                        itemStack == bestDamageItem
+                    }
+
+                    // All items
+                    priorityChoice == Priorities.ATTACK_SPEED -> {
+                        val bestSpeedItem = getBestAttackSpeedItem()
+                        itemStack == bestSpeedItem
+                    }
+
                     // Fall back to a preferred weapon when no special case applies
-                    else -> preferredWeapon.filter(itemFacet)
+                    else -> preferredWeapon.matchesAny(itemStack)
                 }
             }
             .maxOrNull()
@@ -208,8 +254,6 @@ object ModuleAutoWeapon : ClientModule("AutoWeapon", ModuleCategories.COMBAT) {
      * the cooldown progress is not updated.
      */
     fun getAttackSpeed(original: Double): Double {
-        debugParameter("Original Attack Speed") { original }
-
         if (!running || ChangeOnAction.ON_ATTACK !in changeOnActions || !player.hasCooldown) {
             return original
         }

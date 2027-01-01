@@ -19,62 +19,66 @@
 package net.ccbluex.liquidbounce.features.module.modules.render.nametags
 
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet
-import net.ccbluex.liquidbounce.config.types.NamedChoice
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.modules.misc.antibot.ModuleAntiBot
+import net.ccbluex.liquidbounce.features.module.modules.misc.nameprotect.sanitizeForeignInput
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCombineMobs
-import net.ccbluex.liquidbounce.utils.client.asPlainText
-import net.ccbluex.liquidbounce.utils.client.joinToText
 import net.ccbluex.liquidbounce.utils.client.player
-import net.ccbluex.liquidbounce.utils.client.textOf
-import net.ccbluex.liquidbounce.utils.client.withColor
 import net.ccbluex.liquidbounce.utils.combat.EntityTaggingManager
+import net.ccbluex.liquidbounce.utils.combat.TotemPopTracker
 import net.ccbluex.liquidbounce.utils.entity.getActualHealth
 import net.ccbluex.liquidbounce.utils.entity.hasHealthScoreboard
 import net.ccbluex.liquidbounce.utils.entity.ping
-import net.ccbluex.liquidbounce.utils.text.PlainText
+import net.ccbluex.liquidbounce.utils.entity.shortName
+import net.ccbluex.liquidbounce.utils.entity.simpleDisplayName
+import net.ccbluex.liquidbounce.utils.text.withFormat
 import net.minecraft.ChatFormatting
-import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.Style
 import net.minecraft.network.chat.TextColor
+import net.minecraft.util.FormattedCharSequence
+import net.minecraft.util.FormattedCharSequence.codepoint
+import net.minecraft.util.FormattedCharSequence.composite
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
-import java.util.function.Function
+import net.minecraft.world.level.GameType
 import kotlin.math.roundToInt
 
-private val COUNT_STYLE = Style.EMPTY.applyFormats(ChatFormatting.AQUA, ChatFormatting.BOLD)
+internal object NametagTextFormatter : ValueGroup("Text") {
 
-private val BOT_STYLE = Style.EMPTY.applyFormats(ChatFormatting.RED, ChatFormatting.BOLD)
+    private val COUNT_STYLE = Style.EMPTY.applyFormats(ChatFormatting.AQUA, ChatFormatting.BOLD)
 
-private val BABY_TEXT = "Baby ".asPlainText()
+    private val BOT_STYLE = Style.EMPTY.applyFormats(ChatFormatting.RED, ChatFormatting.BOLD)
 
-private val BOT_TEXT = "Bot".asPlainText(BOT_STYLE)
+    private val BABY_TEXT = "Baby ".withFormat()
 
-internal object NametagTextFormatter : Configurable("Text") {
+    private val BOT_TEXT = "Bot".withFormat(BOT_STYLE)
+
+    private val SPACE = codepoint(' '.code, Style.EMPTY)
+
+    private val leftBracket = codepoint('['.code, Style.EMPTY.applyFormat(ChatFormatting.GRAY))
+    private val rightBracket = codepoint(']'.code, Style.EMPTY.applyFormat(ChatFormatting.GRAY))
 
     private val parts by multiEnumChoice(
         "Parts",
-        ObjectLinkedOpenHashSet(Part.entries),
+        ObjectLinkedOpenHashSet(Part.entries - Part.TOTEM_POPS),
         canBeNone = false
     )
 
-    private enum class Part(override val choiceName: String) : NamedChoice, Function<Entity, Component?> {
+    private enum class Part(override val tag: String) : Tagged {
         DISTANCE("Distance") {
-            override fun apply(t: Entity): Component? {
-                if (t === player) return null
+            override fun apply(entity: Entity): FormattedCharSequence? {
+                if (entity === player) return null
 
-                val playerDistanceRounded = player.distanceTo(t).roundToInt()
-                return "${playerDistanceRounded}m".asPlainText(ChatFormatting.GRAY)
+                val playerDistanceRounded = player.distanceTo(entity).roundToInt()
+                return "${playerDistanceRounded}m".withFormat(ChatFormatting.GRAY)
             }
         },
 
         PING("Ping") {
-            private val leftBracket = "[".asPlainText(ChatFormatting.GRAY)
-            private val rightBracket = "]".asPlainText(ChatFormatting.GRAY)
-
-            override fun apply(t: Entity): Component? {
-                val entity = t as? Player ?: return null
+            override fun apply(entity: Entity): FormattedCharSequence? {
+                if (entity !is Player) return null
 
                 val playerPing = entity.ping
 
@@ -84,38 +88,37 @@ internal object NametagTextFormatter : Configurable("Text") {
                     else -> ChatFormatting.GREEN
                 }
 
-                return textOf(
+                return composite(
                     leftBracket,
-                    "${playerPing}ms".asPlainText(coloringBasedOnPing),
+                    "${playerPing}ms".withFormat(coloringBasedOnPing),
                     rightBracket,
                 )
             }
         },
 
         NAME("Name") {
-            override fun apply(entity: Entity): Component {
+            override fun apply(entity: Entity): FormattedCharSequence {
                 val isBaby = entity is LivingEntity && entity.isBaby
 
-                // Optimized entity.getDisplayName()
-                val displayName = entity.team?.getFormattedName(entity.name) ?: entity.name
+                val displayName = entity.simpleDisplayName
 
-                val coloredName = entity.nameColor?.let { nameColor ->
+                val coloredName = (entity.nameColor?.let { nameColor ->
                     displayName.copy().withColor(nameColor)
-                } ?: displayName
+                } ?: displayName).sanitizeForeignInput()
 
                 val count = ModuleCombineMobs.getCombinedCount(entity)
                 return when {
-                    isBaby && count > 1 -> textOf(BABY_TEXT, coloredName, " ($count)".asPlainText(COUNT_STYLE))
-                    isBaby -> textOf(BABY_TEXT, coloredName)
-                    count > 1 -> textOf(coloredName, " ($count)".asPlainText(COUNT_STYLE))
+                    isBaby && count > 1 -> composite(BABY_TEXT, coloredName, " ($count)".withFormat(COUNT_STYLE))
+                    isBaby -> composite(BABY_TEXT, coloredName)
+                    count > 1 -> composite(coloredName, " ($count)".withFormat(COUNT_STYLE))
                     else -> coloredName
                 }
             }
         },
 
         HEALTH("Health") {
-            override fun apply(t: Entity): Component? {
-                val entity = t as? LivingEntity ?: return null
+            override fun apply(entity: Entity): FormattedCharSequence? {
+                if (entity !is LivingEntity) return null
 
                 val actualHealth = (entity.getActualHealth() +
                     if (entity.hasHealthScoreboard()) 0f else entity.absorptionAmount).toInt()
@@ -126,19 +129,62 @@ internal object NametagTextFormatter : Configurable("Text") {
                     else -> ChatFormatting.RED
                 }
 
-                return "$actualHealth HP".asPlainText(healthColor)
+                return "$actualHealth HP".withFormat(healthColor)
+            }
+        },
+
+        GAME_MODE("GameMode") {
+            override fun apply(entity: Entity): FormattedCharSequence? {
+                if (entity !is Player) return null
+
+                val gameMode = entity.gameMode() ?: return null
+
+                val gameModeColor = when (gameMode) {
+                    GameType.SURVIVAL -> ChatFormatting.GREEN
+                    GameType.CREATIVE -> ChatFormatting.RED
+                    GameType.ADVENTURE -> ChatFormatting.YELLOW
+                    GameType.SPECTATOR -> ChatFormatting.GRAY
+                }
+
+                return composite(
+                    leftBracket,
+                    gameMode.shortName().withFormat(gameModeColor),
+                    rightBracket,
+                )
             }
         },
 
         BOT_MARK("BotMark") {
-            override fun apply(t: Entity): Component? {
-                return if (t.isBot) BOT_TEXT else null
+            override fun apply(entity: Entity): FormattedCharSequence? {
+                return if (entity.isBot) BOT_TEXT else null
             }
         },
+
+        TOTEM_POPS("TotemPops") {
+            override fun apply(entity: Entity): FormattedCharSequence? {
+                if (entity !is Player) return null
+
+                return when (val pops = TotemPopTracker.pops(entity)) {
+                    0 -> null
+                    1 -> "1 Pop".withFormat(ChatFormatting.GOLD)
+                    else -> "$pops Pops".withFormat(ChatFormatting.GOLD)
+                }
+            }
+        };
+
+        abstract fun apply(entity: Entity): FormattedCharSequence?
     }
 
-    fun format(entity: Entity): Component {
-        return parts.mapNotNull { it.apply(entity) }.joinToText(PlainText.SPACE)
+    fun format(entity: Entity): FormattedCharSequence {
+        return FormattedCharSequence.fromList(
+            buildList {
+                for (part in parts) {
+                    val s = part.apply(entity) ?: continue
+                    if (this.isNotEmpty()) this += SPACE
+                    this += s
+                }
+            }
+        )
     }
 
 }

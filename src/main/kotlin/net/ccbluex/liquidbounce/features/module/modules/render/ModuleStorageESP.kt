@@ -19,10 +19,9 @@
 package net.ccbluex.liquidbounce.features.module.modules.render
 
 import kotlinx.atomicfu.atomic
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
-import net.ccbluex.liquidbounce.event.events.DrawOutlinesEvent
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -30,29 +29,31 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.player.cheststealer.ModuleChestStealer
 import net.ccbluex.liquidbounce.features.module.modules.player.cheststealer.features.FeatureChestAura
+import net.ccbluex.liquidbounce.render.CachedMeshStorage
 import net.ccbluex.liquidbounce.render.ClientRenderPipelines
-import net.ccbluex.liquidbounce.render.RenderPassRenderState
-import net.ccbluex.liquidbounce.render.addBoxFaces
-import net.ccbluex.liquidbounce.render.addBoxOutlines
+import net.ccbluex.liquidbounce.render.addShapeFaces
+import net.ccbluex.liquidbounce.render.addShapeOutlines
 import net.ccbluex.liquidbounce.render.buildMesh
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.drawGenericBlockESP
 import net.ccbluex.liquidbounce.render.drawLine
+import net.ccbluex.liquidbounce.render.drawLines
+import net.ccbluex.liquidbounce.render.effect.OutlineGlow
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
 import net.ccbluex.liquidbounce.render.getDynamicTransformsUniform
-import net.ccbluex.liquidbounce.render.longLines
-import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
+import net.ccbluex.liquidbounce.render.renderEnvironment
 import net.ccbluex.liquidbounce.render.translate
-import net.ccbluex.liquidbounce.render.utils.DistanceFadeUniformConfigurable
+import net.ccbluex.liquidbounce.render.utils.DistanceFadeUniformValueGroup
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.render.withPush
 import net.ccbluex.liquidbounce.utils.block.AbstractBlockLocationTracker
 import net.ccbluex.liquidbounce.utils.block.ChunkScanner
-import net.ccbluex.liquidbounce.utils.block.outlineBox
-import net.ccbluex.liquidbounce.utils.client.toRadians
 import net.ccbluex.liquidbounce.utils.entity.cameraDistanceSq
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
+import net.ccbluex.liquidbounce.utils.math.PositionedVoxelShape
+import net.ccbluex.liquidbounce.utils.math.center
+import net.ccbluex.liquidbounce.utils.math.mergeAdjacentVoxelShapes
 import net.ccbluex.liquidbounce.utils.math.sq
 import net.ccbluex.liquidbounce.utils.math.toVec3f
 import net.minecraft.core.BlockPos
@@ -68,14 +69,20 @@ import net.minecraft.world.level.block.entity.BarrelBlockEntity
 import net.minecraft.world.level.block.entity.BlockEntity
 import net.minecraft.world.level.block.entity.BrewingStandBlockEntity
 import net.minecraft.world.level.block.entity.ChestBlockEntity
+import net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity
 import net.minecraft.world.level.block.entity.CrafterBlockEntity
 import net.minecraft.world.level.block.entity.DecoratedPotBlockEntity
 import net.minecraft.world.level.block.entity.DispenserBlockEntity
+import net.minecraft.world.level.block.entity.DropperBlockEntity
 import net.minecraft.world.level.block.entity.EnderChestBlockEntity
 import net.minecraft.world.level.block.entity.HopperBlockEntity
+import net.minecraft.world.level.block.entity.ShelfBlockEntity
 import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity
+import net.minecraft.world.level.block.entity.TrappedChestBlockEntity
 import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.world.phys.AABB
+import net.minecraft.world.phys.shapes.VoxelShape
 import java.awt.Color
 
 /**
@@ -88,7 +95,7 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
 
     private val modes = choices("Mode", GlowMode, arrayOf(BoxMode, GlowMode))
 
-    sealed class ChestType(name: String, defaultColor: Color4b) : ToggleableConfigurable(this, name, enabled = true) {
+    sealed class ChestType(name: String, defaultColor: Color4b) : ToggleableValueGroup(this, name, enabled = true) {
         val color by color("Color", defaultColor)
         val tracers by boolean("Tracers", false)
 
@@ -104,24 +111,34 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
                 && (ignoreDistance || entity.position().cameraDistanceSq() < distanceFade.farEnd.sq())
 
         object Chest : ChestType("Chest", Color4b(0, 100, 255))
+        object TrappedChest : ChestType("TrappedChest", Color4b(220, 60, 40))
+        object Barrel : ChestType("Barrel", Color4b(0xf6, 0x82, 0x1f))
         object EnderChest : ChestType("EnderChest", Color4b(Color.MAGENTA))
         object Furnace : ChestType("Furnace", Color4b(79, 79, 79))
         object BrewingStand : ChestType("BrewingStand", Color4b(139, 69, 19))
         object Dispenser : ChestType("Dispenser", Color4b(Color.LIGHT_GRAY))
+        object Dropper : ChestType("Dropper", Color4b(130, 110, 90))
         object Hopper : ChestType("Hopper", Color4b(Color.GRAY))
         object ShulkerBox : ChestType("ShulkerBox", Color4b(Color(0x6e, 0x4d, 0x6e).brighter()))
         object Pot : ChestType("Pot", Color4b(209, 134, 0))
+        object Bookshelf : ChestType("Bookshelf", Color4b(139, 90, 43))
+        object Shelf : ChestType("Shelf", Color4b(160, 82, 45))
     }
 
     private val allTypes = arrayOf(
         ChestType.Chest,
+        ChestType.TrappedChest,
+        ChestType.Barrel,
         ChestType.EnderChest,
         ChestType.Furnace,
         ChestType.BrewingStand,
         ChestType.Dispenser,
+        ChestType.Dropper,
         ChestType.Hopper,
         ChestType.ShulkerBox,
         ChestType.Pot,
+        ChestType.Bookshelf,
+        ChestType.Shelf,
     )
 
     init {
@@ -129,8 +146,11 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
     }
 
     private val requiresChestStealer by boolean("RequiresChestStealer", false)
+    private val mergeAdjacent by boolean("MergeAdjacent", false).onChanged {
+        markDirtyForModes()
+    }
 
-    private val distanceFade = tree(DistanceFadeUniformConfigurable())
+    val distanceFade = tree(DistanceFadeUniformValueGroup())
 
     override fun onEnabled() {
         ChunkScanner.subscribe(StorageScanner)
@@ -140,14 +160,20 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
         ChunkScanner.unsubscribe(StorageScanner)
     }
 
-    private object BoxMode : Choice("Box") {
-        override val parent: ChoiceConfigurable<Choice>
+    private object BoxMode : Mode("Box") {
+        override val parent: ModeValueGroup<Mode>
             get() = modes
 
-        val dirtyFlag = atomic(true)
+        private val dirtyFlag = atomic(true)
 
-        private val blockFacesRenderState = RenderPassRenderState("${ModuleStorageESP.name} $name BlockFaces")
-        private val blockOutlinesRenderState = RenderPassRenderState("${ModuleStorageESP.name} $name BlockOutlines")
+        private val blockFacesRenderState = CachedMeshStorage("${ModuleStorageESP.name} $name BlockFaces")
+        private val blockOutlinesRenderState = CachedMeshStorage("${ModuleStorageESP.name} $name BlockOutlines")
+
+        fun markDirty() {
+            if (this.running) {
+                dirtyFlag.value = true
+            }
+        }
 
         override fun enable() {
             dirtyFlag.value = true
@@ -170,30 +196,32 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
         @Suppress("unused")
         private val renderHandler = handler<WorldRenderEvent> { event ->
             if (outline) {
-                mc.mainRenderTarget.drawGenericBlockESP(
+                mc.gameRenderer.mainRenderTarget().drawGenericBlockESP(
                     renderState = blockOutlinesRenderState,
                     pipeline = ClientRenderPipelines.relativeLines(useColor = true),
                     distanceFade = distanceFade,
                 ) {
-                    getDynamicTransformsUniform(modelView = event.matrixStack.last().pose())
+                    getDynamicTransformsUniform(
+                        modelView = event.poseStack.last().pose(),
+                    )
                 }
             }
 
-            mc.mainRenderTarget.drawGenericBlockESP(
+            mc.gameRenderer.mainRenderTarget().drawGenericBlockESP(
                 renderState = blockFacesRenderState,
                 pipeline = ClientRenderPipelines.relativeQuads(useColor = true),
                 distanceFade = distanceFade,
             ) {
-                getDynamicTransformsUniform(modelView = event.matrixStack.last().pose())
+                getDynamicTransformsUniform(
+                    modelView = event.poseStack.last().pose(),
+                )
             }
 
             if (entityBoxes.isEmpty()) return@handler
 
-            val matrixStack = event.matrixStack
+            val matrixStack = event.poseStack
 
-            renderEnvironmentForWorld(matrixStack) {
-                startBatch()
-
+            event.renderEnvironment {
                 for ((entity, box, color) in entityBoxes) {
                     val baseColor = color.with(a = 50)
                     val outlineColor = if (outline) color.with(a = 100) else null
@@ -203,8 +231,6 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
                         drawBox(box, baseColor, outlineColor)
                     }
                 }
-
-                commitBatch()
             }
         }
 
@@ -240,13 +266,16 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
                 return@handler
             }
 
+            val mergedShapes = collectTrackedBlockShapes()
+
             blockFacesRenderState.buildMesh(
                 pipeline = ClientRenderPipelines.relativeQuads(useColor = true),
-            ) { pose ->
-                forEachTrackedBlockBoxes { blockPos, type, outlineBox ->
+                origin = player.blockPosition(),
+            ) { pose, origin ->
+                for (mergedShape in mergedShapes) {
                     pose.withPush {
-                        translate(blockPos)
-                        addBoxFaces(last().pose(), outlineBox, type.color.alpha(50))
+                        translate(mergedShape.blockPos, origin)
+                        addShapeFaces(last().pose(), mergedShape.shape, mergedShape.key.color.alpha(50))
                     }
                 }
             }
@@ -254,11 +283,12 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
             if (outline) {
                 blockOutlinesRenderState.buildMesh(
                     pipeline = ClientRenderPipelines.relativeLines(useColor = true),
-                ) { pose ->
-                    forEachTrackedBlockBoxes { blockPos, type, outlineBox ->
+                    origin = player.blockPosition(),
+                ) { pose, origin ->
+                    for (mergedShape in mergedShapes) {
                         pose.withPush {
-                            translate(blockPos)
-                            addBoxOutlines(last().pose(), outlineBox, type.color.alpha(100))
+                            translate(mergedShape.blockPos, origin)
+                            addShapeOutlines(last().pose(), mergedShape.shape, mergedShape.key.color.alpha(100))
                         }
                     }
                 }
@@ -267,10 +297,20 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
 
     }
 
-    object GlowMode : Choice("Glow") {
-        internal val dirtyFlag = atomic(true)
+    object GlowMode : Mode("Glow") {
+        private val dirtyFlag = atomic(true)
 
-        private val renderState = RenderPassRenderState("${ModuleStorageESP.name} $name")
+        init {
+            OutlineGlow.styles(this)
+        }
+
+        private val renderState = CachedMeshStorage("${ModuleStorageESP.name} $name")
+
+        internal fun markDirty() {
+            if (this.running) {
+                dirtyFlag.value = true
+            }
+        }
 
         override fun enable() {
             dirtyFlag.value = true
@@ -283,23 +323,19 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
             super.disable()
         }
 
-        override val parent: ChoiceConfigurable<Choice>
+        override val parent: ModeValueGroup<Mode>
             get() = modes
 
         @Suppress("unused")
-        private val glowRenderHandler = handler<DrawOutlinesEvent> { event ->
-            if (event.type != DrawOutlinesEvent.OutlineType.MINECRAFT_GLOW) {
-                return@handler
-            }
-
-            val dirty = event.renderTarget.drawGenericBlockESP(
-                renderState = renderState,
-                pipeline = ClientRenderPipelines.outlineQuads(useColor = true),
-                distanceFade = distanceFade,
-            )
-
-            if (dirty) {
-                event.markDirty()
+        private val glowRenderHandler = handler<WorldRenderEvent> { event ->
+            OutlineGlow.drawMeshes(GlowMode, event.renderTarget) { target ->
+                target.drawGenericBlockESP(
+                    renderState = renderState,
+                    pipeline = ClientRenderPipelines.outlineQuads(useColor = true),
+                    distanceFade = distanceFade,
+                ) {
+                    getDynamicTransformsUniform(modelView = event.poseStack.last().pose())
+                }
             }
         }
 
@@ -316,13 +352,14 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
 
             renderState.buildMesh(
                 pipeline = ClientRenderPipelines.outlineQuads(useColor = true),
-            ) { pose ->
+                origin = player.blockPosition(),
+            ) { pose, origin ->
                 // non-model blocks are already processed by WorldRenderer where we injected code which renders
                 // their outline
-                forEachTrackedBlockBoxes({ it.renderShape != RenderShape.MODEL }) { blockPos, type, outlineBox ->
+                for (mergedShape in collectTrackedBlockShapes { it.renderShape != RenderShape.MODEL }) {
                     pose.withPush {
-                        translate(blockPos)
-                        addBoxFaces(last().pose(), outlineBox, type.color)
+                        translate(mergedShape.blockPos, origin)
+                        addShapeFaces(last().pose(), mergedShape.shape, mergedShape.key.color)
                     }
                 }
             }
@@ -331,28 +368,32 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
 
     @Suppress("unused")
     private val renderHandler = handler<WorldRenderEvent> { event ->
-        if (StorageScanner.isEmpty()) return@handler
-
         val types = allTypes.filter { it.tracers && !it.color.isTransparent }
         if (types.isEmpty()) return@handler
 
-        renderEnvironmentForWorld(event.matrixStack) {
-            val eyeVector = Vec3f(0.0, 0.0, 1.0)
-                .rotatePitch(-camera.xRot().toRadians())
-                .rotateYaw(-camera.yRot().toRadians())
+        event.renderEnvironment {
+            val eyeVector = Vec3f.eyeVector(camera)
 
-            startBatch()
-            longLines {
+            if (!StorageScanner.isEmpty()) {
                 for (type in types) {
                     for (blockPos in StorageScanner.iterate(type)) {
                         if (!type.shouldRender(blockPos)) continue
-                        val pos = relativeToCamera(blockPos.center).toVec3f()
+                        val pos = blockPos.center.subtract(camera.position()).toVec3f()
 
                         drawLine(eyeVector, pos, type.color.argb)
                     }
                 }
             }
-            commitBatch()
+
+            for (entity in mc.level?.entitiesForRendering() ?: return@handler) {
+                val category = entity.categorize() ?: continue
+                if (!category.shouldRender(entity) || !category.tracers) continue
+
+                val pos = entity.interpolateCurrentPosition(event.partialTicks).subtract(camera.position()).toVec3f()
+                val topPos = pos.add(0f, entity.bbHeight, 0f)
+
+                drawLines(category.color.argb, eyeVector, pos, pos, topPos)
+            }
         }
     }
 
@@ -372,22 +413,27 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
     @JvmStatic
     fun BlockEntity?.categorize(): ChestType? {
         return when (this) {
-            is ChestBlockEntity, is BarrelBlockEntity -> ChestType.Chest
+            is TrappedChestBlockEntity -> ChestType.TrappedChest
+            is ChestBlockEntity -> ChestType.Chest
+            is BarrelBlockEntity -> ChestType.Barrel
             is EnderChestBlockEntity -> ChestType.EnderChest
             is AbstractFurnaceBlockEntity -> ChestType.Furnace
             is BrewingStandBlockEntity -> ChestType.BrewingStand
+            is DropperBlockEntity -> ChestType.Dropper
             is DispenserBlockEntity -> ChestType.Dispenser
             is CrafterBlockEntity -> ChestType.Dispenser
             is HopperBlockEntity -> ChestType.Hopper
             is ShulkerBoxBlockEntity -> ChestType.ShulkerBox
             is DecoratedPotBlockEntity -> ChestType.Pot
+            is ChiseledBookShelfBlockEntity -> ChestType.Bookshelf
+            is ShelfBlockEntity -> ChestType.Shelf
             else -> null
         }
     }
 
-    private inline fun forEachTrackedBlockBoxes(
+    private inline fun forEachTrackedBlockShapes(
         skipWhen: (BlockState) -> Boolean = { false },
-        block: (blockPos: BlockPos, type: ChestType, outlineBox: AABB) -> Unit,
+        block: (blockPos: BlockPos, type: ChestType, outlineShape: VoxelShape) -> Unit,
     ) {
         for ((blockPos, type) in StorageScanner.iterate()) {
             if (type.color.isTransparent || !type.shouldRender(blockPos, ignoreDistance = true)) continue
@@ -396,21 +442,59 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
 
             if (blockState.isAir || skipWhen(blockState)) continue
 
-            val boundingBox = blockState.outlineBox(blockPos)
+            val outlineShape = blockState.getShape(world, blockPos)
 
-            block(blockPos, type, boundingBox)
+            block(blockPos, type, outlineShape)
         }
     }
 
+    private inline fun collectTrackedBlockShapes(
+        skipWhen: (BlockState) -> Boolean = { false },
+    ): List<PositionedVoxelShape<ChestType>> {
+        val shapes = buildList {
+            forEachTrackedBlockShapes(skipWhen) { blockPos, type, outlineShape ->
+                add(
+                    PositionedVoxelShape(
+                        blockPos = blockPos.asLong(),
+                        key = type,
+                        shape = outlineShape,
+                    )
+                )
+            }
+        }
+
+        return if (mergeAdjacent) shapes.mergeAdjacentVoxelShapes() else shapes
+    }
+
+    private fun markDirtyForModes() {
+        GlowMode.markDirty()
+        BoxMode.markDirty()
+    }
+
     private object StorageScanner : AbstractBlockLocationTracker.State2BlockPos<ChestType>() {
+        override val shouldCallRecordBlockOnChunkUpdate: Boolean
+            get() = false
+
+        /**
+         * The client creates every block entity right away when the chunk packet arrives
+         * ([net.minecraft.world.level.chunk.LevelChunk.replaceWithPacketData]), so the map is complete.
+         *
+         * @see net.minecraft.client.renderer.chunk.SectionCopy
+         */
+        override fun chunkUpdate(chunk: LevelChunk) {
+            for ((pos, blockEntity) in chunk.blockEntities) {
+                blockEntity.categorize()?.let { track(pos, it) }
+            }
+        }
+
         override fun getStateFor(pos: BlockPos, state: BlockState): ChestType? {
-            val chunk = mc.level?.getChunk(pos) ?: return null
-            return chunk.getBlockEntity(pos)?.categorize()
+            if (!state.hasBlockEntity()) return null
+
+            return mc.level?.getBlockEntity(pos).categorize()
         }
 
         override fun onUpdated() {
-            GlowMode.dirtyFlag.value = true
-            BoxMode.dirtyFlag.value = true
+            markDirtyForModes()
         }
     }
 
@@ -423,4 +507,7 @@ object ModuleStorageESP : ClientModule("StorageESP", ModuleCategories.RENDER, al
             return super.running
         }
 
+    fun showTracers() : Boolean {
+        return this.running && allTypes.any { it.tracers }
+    }
 }

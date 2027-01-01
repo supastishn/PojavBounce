@@ -18,10 +18,11 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement.speed
 
+import net.ccbluex.agent.simulation.SimulatedInput
+import net.ccbluex.agent.simulation.SimulatedPlayer
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
-import net.ccbluex.liquidbounce.utils.block.getState
-import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayer
-import net.ccbluex.liquidbounce.utils.entity.set
+import net.ccbluex.liquidbounce.utils.block.stateOrEmpty
+import net.ccbluex.liquidbounce.utils.entity.fromClientPlayer
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.Pose
@@ -37,11 +38,7 @@ object SpeedAntiCornerBump : MinecraftShortcuts {
      * Called when the speed mode might jump. Decides if the jump should be delayed.
      */
     fun shouldDelayJump(): Boolean {
-        val input = SimulatedPlayer.SimulatedPlayerInput.fromClientPlayer(DirectionalInput(player.input))
-
-        input.set(
-            jump = true
-        )
+        val input = SimulatedInput.fromClientPlayer(DirectionalInput(player.input), jump = true)
 
         val simulatedPlayer = SimulatedPlayer.fromClientPlayer(input)
 
@@ -72,29 +69,29 @@ object SpeedAntiCornerBump : MinecraftShortcuts {
         // Times the player jumped. Starts at 1 because we already jump on the first tick() call.
         var jumpCount = 1
         // Holds the last position where the player was on ground. The player is on ground when the method starts.
-        var lastGroundPos = simulatedPlayer.pos
+        var lastGroundPos = simulatedPlayer.position()
 
         for (tickIdx in 0..65) {
             simulatedPlayer.tick()
 
             // Jump is already good. No need to change anything about it.
-            if (simulatedPlayer.onGround) {
+            if (simulatedPlayer.onGround()) {
                 if (jumpCount++ >= n) {
                     break
                 }
 
-                lastGroundPos = simulatedPlayer.pos
+                lastGroundPos = simulatedPlayer.position()
             }
 
             if (simulatedPlayer.horizontalCollision) {
                 // If we hit the wall while going upwards, it doesn't make sense to delay, since we will hit the block
                 // anyway.
-                if (jumpCount == 1 && simulatedPlayer.velocity.y > 0.0) {
+                if (jumpCount == 1 && simulatedPlayer.deltaMovement.y > 0.0) {
                     return null
                 }
 
                 // Check if it makes sense to try to jump on the block
-                if (!canJumpOnBlock(simulatedPlayer.pos, lastGroundPos)) {
+                if (!canJumpOnBlock(simulatedPlayer.position(), lastGroundPos)) {
                     return null
                 }
 
@@ -126,7 +123,7 @@ object SpeedAntiCornerBump : MinecraftShortcuts {
             for (z in blockPos.z..blockPos2.z) {
                 jumpOnPos.x = x
                 jumpOnPos.z = z
-                val jumpOnState = jumpOnPos.getState()!!
+                val jumpOnState = jumpOnPos.stateOrEmpty
 
                 // Simple check that asserts that we can actually reach the block with a jump.
                 if (jumpOnPos.y + 1 - lastGroundPos.y > 1.3) {
@@ -146,14 +143,14 @@ object SpeedAntiCornerBump : MinecraftShortcuts {
                 val canEnterBlockAbove =
                     canPlayerEnterBlockPos(
                         posOneAboveJumpOnBlock,
-                        posOneAboveJumpOnBlock.getState()!!,
+                        posOneAboveJumpOnBlock.stateOrEmpty,
                         currentlyConsideredPlayerBox,
                         tolerateLowBoundingBoxes = true,
                     )
                 val canEnterBlockTwoAbove =
                     canPlayerEnterBlockPos(
                         posTwoAboveJumpOnBlock,
-                        posTwoAboveJumpOnBlock.getState()!!,
+                        posTwoAboveJumpOnBlock.stateOrEmpty,
                         currentlyConsideredPlayerBox,
                         tolerateLowBoundingBoxes = false,
                     )

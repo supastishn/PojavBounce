@@ -19,16 +19,17 @@
 
 package net.ccbluex.liquidbounce.integration.backend.browser
 
-import net.ccbluex.liquidbounce.config.types.Value
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
-import net.ccbluex.liquidbounce.integration.IntegrationListener
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.features.addon.AddonApi
 import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager
-import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager.browserBackend
+import net.ccbluex.liquidbounce.integration.backend.BrowserBackendProvider
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.render.refreshRate
 import kotlin.math.max
 
-object GlobalBrowserSettings : Configurable("GlobalRenderer") {
+object GlobalBrowserSettings : ValueGroup("GuiRenderer") {
 
     /**
      * Quality setting that controls the rendering resolution.
@@ -42,40 +43,41 @@ object GlobalBrowserSettings : Configurable("GlobalRenderer") {
     }
 
     /**
-     * Uses GPU acceleration for rendering the browser.
+     * Applies on the next start.
      */
-    var accelerated: Value<Boolean>? = null
+    lateinit var backendChoice: ChoiceListValue<Tagged>
         private set
 
-    init {
-        if (browserBackend.isAccelerationSupported) {
-            accelerated = boolean("Accelerated(BETA)", false).onChanged {
-                mc.execute {
-                    IntegrationListener.restart()
-                    mc.updateTitle()
-                }
-            }
-        }
+    private object AskBackend : Tagged {
+        override val tag = "Ask"
+    }
+
+    /**
+     * Add-ons register their backends after this group is created, so the choice is built once they did.
+     */
+    internal fun createBackendChoice(backends: List<BrowserBackendProvider>) {
+        backendChoice = enumChoice("Backend", AskBackend, linkedSetOf<Tagged>(AskBackend).apply { addAll(backends) })
     }
 
 }
 
+@AddonApi
 open class BrowserSettings(
     fpsLimit: Int = 0,
     update: Runnable,
-) : Configurable("Renderer") {
+) : ValueGroup("Renderer") {
 
     /**
      * The maximum frames per second the browser renderer should run at.
      */
-    val fps = int("Fps", fpsLimit, 0..max(0, refreshRate), "FPS").onChanged {
+    val fps = int("Fps", fpsLimit, 0..max(0, refreshRate.toInt()), "FPS").onChanged {
         mc.execute(update)
     }
 
     val currentFps: Int
         get() {
             val fpsValue = fps.get()
-            return if (fpsValue <= 0) refreshRate else fpsValue
+            return if (fpsValue <= 0) refreshRate.toInt() else fpsValue
         }
 
 }

@@ -19,13 +19,13 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.aimbot
 
-import net.ccbluex.liquidbounce.event.tickHandler
+import net.ccbluex.agent.simulation.PositionExtrapolation
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
+import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.projectiles.SituationalProjectileAngleCalculator
-import net.ccbluex.liquidbounce.utils.entity.ConstantPositionExtrapolation
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.render.trajectory.TrajectoryInfo
 import net.minecraft.world.InteractionHand
@@ -34,19 +34,19 @@ import net.minecraft.world.phys.Vec3
 
 object ModuleDroneControl : ClientModule("DroneControl", ModuleCategories.COMBAT) {
 
-    private val rotationsConfigurable = tree(RotationsConfigurable(this))
+    private val rotations = tree(RotationsValueGroup(this))
 
     var screen: DroneControlScreen? = null
 
     override fun onEnabled() {
         screen = DroneControlScreen()
 
-        mc.setScreen(screen)
+        mc.gui.setScreen(screen)
     }
 
     override fun onDisabled() {
-        if (mc.screen == screen) {
-            mc.setScreen(null)
+        if (mc.gui.screen() == screen) {
+            mc.gui.setScreen(null)
         }
 
         screen = null
@@ -55,23 +55,19 @@ object ModuleDroneControl : ClientModule("DroneControl", ModuleCategories.COMBAT
     var currentTarget: Pair<Entity, Vec3>? = null
     var mayShoot = false
 
-    private val repeatable = tickHandler {
+    @Suppress("unused")
+    private val repeatable = handler<GameTickEvent> {
         val currentRotation = currentTarget?.let { (entity, pos) ->
             SituationalProjectileAngleCalculator.calculateAngleFor(
                 TrajectoryInfo.BOW_FULL_PULL,
                 sourcePos = player.eyePosition,
-                targetPosFunction = ConstantPositionExtrapolation(pos),
+                targetPosFunction = PositionExtrapolation.constant(pos),
                 targetShape = entity.dimensions
             )
         }
 
         if (currentRotation != null) {
-            RotationManager.setRotationTarget(
-                rotation = currentRotation,
-                configurable = rotationsConfigurable,
-                priority = Priority.NORMAL,
-                provider = ModuleDroneControl
-            )
+            rotations.rotateTo(currentRotation, Priority.NORMAL, considerInventory = true)
         }
 
         if (mayShoot) {

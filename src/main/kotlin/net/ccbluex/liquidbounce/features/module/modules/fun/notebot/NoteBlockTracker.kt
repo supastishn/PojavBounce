@@ -19,18 +19,17 @@
 package net.ccbluex.liquidbounce.features.module.modules.`fun`.notebot
 
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
-import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlock
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlockRotation
-import net.ccbluex.liquidbounce.utils.block.getState
+import net.ccbluex.liquidbounce.utils.block.stateOrEmpty
 import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
-import net.minecraft.network.protocol.game.ServerboundSwingPacket
+import net.minecraft.network.protocol.game.ServerboundPunchPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
-import net.minecraft.world.phys.BlockHitResult
 
 class NoteBlockTracker(val pos: BlockPos): MinecraftShortcuts {
     var currentNote: Int? = null
@@ -60,21 +59,15 @@ class NoteBlockTracker(val pos: BlockPos): MinecraftShortcuts {
 
     // TODO switch to empty slot?
     private fun interact() {
-        val blockState = this.pos.getState()!!
         val raytrace = raytraceBlockRotation(
             player.eyePosition,
             this.pos,
-            blockState,
+            pos.stateOrEmpty,
             range = ModuleNotebot.range.toDouble(),
             wallsRange = ModuleNotebot.range.toDouble()
         ) ?: return
 
-        val blockHitResult: BlockHitResult = raytraceBlock(
-            ModuleNotebot.range.toDouble(),
-            raytrace.rotation,
-            this.pos,
-            blockState,
-        ) ?: return
+        val blockHitResult = raytraceBlock(ModuleNotebot.range.toDouble(), raytrace.rotation, pos) ?: return
 
         network.send(
             ServerboundMovePlayerPacket.Rot(
@@ -107,7 +100,7 @@ class NoteBlockTracker(val pos: BlockPos): MinecraftShortcuts {
             )
         }
 
-        network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
+        network.send(ServerboundPunchPacket.INSTANCE)
 
 //        interaction.sendSequencedPacket(world) { sequence ->
 //            PlayerActionC2SPacket(

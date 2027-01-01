@@ -25,12 +25,6 @@ complexity:
 
 performance:
   active: true
-  ArrayPrimitive:
-    active: true
-  CouldBeSequence:
-    active: true
-  ForEachOnRange:
-    active: true
   UnnecessaryPartOfBinaryExpression:
     active: true
   UnnecessaryTemporaryInstantiation:
@@ -52,10 +46,12 @@ style:
   LoopWithTooManyJumpStatements:
     active: true
     maxJumpCount: 3
+  StringShouldBeRawString:
+    active: false
   #  UnusedImports:
   #    active: true
   WildcardImport:
-    active: true
+    active: false
   ForbiddenComment:
     active: false
   UnusedPrivateProperty:

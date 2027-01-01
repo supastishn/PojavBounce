@@ -18,36 +18,34 @@
  */
 package net.ccbluex.liquidbounce.utils.aiming
 
+import net.ccbluex.liquidbounce.features.addon.AddonApi
+import net.ccbluex.liquidbounce.utils.aiming.aim.AimGoal
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.data.Surface
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotationProcessor
-import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
+import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.minecraft.world.entity.Entity
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * An aim plan is a plan to aim at a certain rotation.
  * It is being used to calculate the next rotation to aim at.
- *
- * @param rotation The rotation we want to aim at.
- * @param angleSmooth The mode of the smoother.
  */
+@AddonApi
 @Suppress("LongParameterList")
-class RotationTarget(
-    val rotation: Rotation,
-    var entity: Entity? = null,
-    /**
-     * The rotation processors which are being used to calculate the next rotation.
-     * This list should start with [net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth]
-     * and then continue with other processors like [ShortStopRotationProcessor] and [FailFocus].
-     */
-    val processors: List<RotationProcessor> = emptyList(),
+class RotationTarget @JvmOverloads constructor(
+    val yaw: Float?,
+    val pitch: Float?,
+    val entity: Entity? = null,
+    val aim: RotationProcessor? = null,
     /**
      * The ticks until reset defines the amount of ticks until we are rotating back.
      */
-    val ticksUntilReset: Int,
+    val ticksUntilReset: Int = 1,
     /**
      * The reset threshold defines the threshold at which we are going to reset the aim plan.
      * The threshold is being calculated by the distance between the current rotation and the rotation we want to aim.
@@ -55,46 +53,61 @@ class RotationTarget(
      * TODO: Replace this with a fixed check that checks if our current mouse movement
      *   outperforms the threshold.
      */
-    val resetThreshold: Float,
+    val resetThreshold: Float = 1f,
     /**
      * Consider if the inventory is open or not. If the inventory is open, we might not want to continue updating.
      */
-    val considerInventory: Boolean,
-    val movementCorrection: MovementCorrection,
-    /**
-     * What should be done if the target rotation has been reached. Can be `null`.
-      */
-    val whenReached: RestrictedSingleUseAction? = null
+    val considerInventory: Boolean = false,
+    val movementCorrection: MovementCorrection = MovementCorrection.SILENT,
+    surface: Surface? = null,
+    val tolerance: Float = 0f,
 ) {
+
+    val surface: Surface? = surface ?: entity?.let(Surface::of)
+
+    internal var onGoing: ((going: Rotation) -> Boolean)? = null
+
+    @AddonApi
+    val isMetByServer: Boolean
+        get() = isMetBy(RotationManager.serverRotation)
+
+    fun rotation(otherwise: Rotation) = Rotation(yaw ?: otherwise.yaw, pitch ?: otherwise.pitch)
+
+    @AddonApi
+    fun isMetBy(rotation: Rotation): Boolean {
+        surface?.let { return it.isHitBy(player.eyePosition, rotation) }
+
+        val margin = max(tolerance, RotationUtil.gcd.toFloat() / 2)
+        val delta = rotation.rotationDeltaTo(rotation(otherwise = rotation))
+        return abs(delta.deltaYaw) <= margin && abs(delta.deltaPitch) <= margin
+    }
+
+    internal fun going(rotation: Rotation) {
+        if (onGoing?.invoke(rotation) == true) {
+            onGoing = null
+        }
+    }
 
     /**
      * Calculates the next rotation to aim at.
      * [currentRotation] is the current rotation or rather last rotation we aimed at. It is being used to calculate the
      * next rotation.
-     *
-     * We might even return null if we do not want to aim at anything yet.
      */
-    fun towards(currentRotation: Rotation, isResetting: Boolean): Rotation {
-        if (isResetting) {
-            entity = null
-            return process(currentRotation, player.rotation)
-        }
-
-        return process(currentRotation, rotation)
+    fun towards(currentRotation: Rotation, isResetting: Boolean, isFresh: Boolean): Rotation {
+        val camera = player.rotation
+        val goal = if (isResetting) AimGoal(camera) else goal(camera)
+        val turn = (aim ?: return goal.rotation).turn(currentRotation, goal, isFresh)
+        return currentRotation.add(y = turn.deltaYaw, x = turn.deltaPitch)
     }
 
-    private fun process(currentRotation: Rotation, targetRotation: Rotation): Rotation {
-        var targetRotation = targetRotation
-
-        if (processors.isEmpty()) {
-            return targetRotation
-        }
-
-        for (processor in processors) {
-            // We process the rotation with the processor but only the [targetRotation] is being updated.
-            targetRotation = processor.process(this, currentRotation, targetRotation)
-        }
-        return targetRotation
+    private fun goal(camera: Rotation): AimGoal {
+        val size = surface?.sizeFrom(player.eyePosition)
+        return AimGoal(
+            rotation(otherwise = camera),
+            width = size?.deltaYaw ?: (tolerance * 2),
+            height = size?.deltaPitch ?: (tolerance * 2),
+            entity = entity,
+        )
     }
 
 }

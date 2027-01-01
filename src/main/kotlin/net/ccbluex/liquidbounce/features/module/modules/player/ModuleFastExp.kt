@@ -18,9 +18,11 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.player
 
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.event.Required
+import net.ccbluex.liquidbounce.event.requires
 import net.ccbluex.liquidbounce.event.tickConditional
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.event.tickUntil
@@ -30,19 +32,20 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleFastExp.NoW
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleFastExp.NoWaste.minDurabilityToStartRepair
 import net.ccbluex.liquidbounce.injection.mixins.minecraft.entity.MixinExperienceOrbAccessor
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
-import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
 import net.ccbluex.liquidbounce.utils.input.InputBind
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
-import net.ccbluex.liquidbounce.utils.inventory.OffHandSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.useHotbarSlotOrOffhand
 import net.ccbluex.liquidbounce.utils.item.durability
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.kotlin.random
+import net.ccbluex.liquidbounce.utils.world.any
+import net.ccbluex.liquidbounce.utils.world.entityGetter
+import net.minecraft.world.entity.EntityTypes
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.item.Items
 import net.minecraft.world.item.enchantment.Enchantments
@@ -73,11 +76,11 @@ object ModuleFastExp : ClientModule(
      */
     private const val EXPERIENCE_PER_BOTTLE = 7
 
-    private object Rotate : ToggleableConfigurable(this, "Rotate", true) {
-        val rotations = tree(RotationsConfigurable(this))
+    private object Rotate : ToggleableValueGroup(this, "Rotate", true) {
+        val rotations = tree(RotationsValueGroup(this))
     }
 
-    private object NoWaste : ToggleableConfigurable(this, "NoWaste", true) {
+    private object NoWaste : ToggleableValueGroup(this, "NoWaste", true) {
         /**
          * If at least one of the items to repair has durability lower than or equal to [minDurabilityToStartRepair],
          * the module will start throwing experience bottles.
@@ -103,14 +106,14 @@ object ModuleFastExp : ClientModule(
         tree(NoWaste)
     }
 
-    private val throwMode = choices(this,
+    private val throwMode = modes(this,
         "ThrowMode",
         Normal ,
         arrayOf(Normal, Fast)
     )
 
-    private sealed class ThrowMode(name: String) : Choice(name) {
-        final override val parent: ChoiceConfigurable<ThrowMode>
+    private sealed class ThrowMode(name: String) : Mode(name) {
+        final override val parent: ModeValueGroup<ThrowMode>
             get() = throwMode
 
         abstract fun nextTickItems(): Float
@@ -143,28 +146,21 @@ object ModuleFastExp : ClientModule(
     }
 
     @Suppress("unused")
-    private val repeatable = tickHandler {
+    private val repeatable = tickHandler(onCancellation = { resetRepair() }) {
+        // A screen only pauses the repair, ending the run by it would reset the count
         if (InventoryManager.isHandledScreenOpen) {
-            // doesn't throw exp bottles when an inventory is open
-            // yet doesn't stop the repairing process either
-            // allowing to refill the hotbar with exp bottles, if needed.
             return@tickHandler
         }
 
-        val slot = Slots.OffhandWithHotbar.findSlot(Items.EXPERIENCE_BOTTLE)
-        if (slot == null || player.isDeadOrDying) {
-            bottlesUsed = 0
-            bottlesRequired = 0
-            repairing = false
-            return@tickHandler
-        }
+        requires { !player.isDeadOrDying }
+        val slot = requires { Slots.OffhandWithHotbar.findSlot(Items.EXPERIENCE_BOTTLE) }
 
         if (!NoWaste.enabled) {
             action(slot)
             return@tickHandler
         }
 
-        val bottlesRequiredCurrently = getRequiredExperienceBottleCount(slot)
+        val bottlesRequiredCurrently = getRequiredExperienceBottleCount(slot.value)
 
         if (bottlesRequiredCurrently < 1) {
             bottlesUsed = 0
@@ -190,9 +186,15 @@ object ModuleFastExp : ClientModule(
         }
     }
 
+    private fun resetRepair() {
+        bottlesUsed = 0
+        bottlesRequired = 0
+        repairing = false
+    }
+
     private fun anyExpOrbMovingToPlayer(): Boolean =
-        world.entitiesForRendering().any {
-            (it is MixinExperienceOrbAccessor) && it.followingPlayer === player
+        world.entityGetter.any(EntityTypes.EXPERIENCE_ORB) {
+            (it as MixinExperienceOrbAccessor).followingPlayer === player
                 && it.deltaMovement.lengthSqr() > player.deltaMovement.lengthSqr()
         }
 
@@ -207,31 +209,28 @@ object ModuleFastExp : ClientModule(
         }
     }
 
-    private suspend fun action(slot: HotbarItemSlot) {
+    private suspend fun action(slot: Required<HotbarItemSlot>) {
         CombatManager.pauseCombatForAtLeast(combatPauseTime)
 
-        if (Rotate.enabled) {
+        val pitch = if (Rotate.enabled) {
             tickUntil {
-                val rotation = Rotation(player.yRot, 90f)
-                RotationManager.setRotationTarget(
-                    Rotate.rotations.toRotationTarget(rotation),
-                    Priority.IMPORTANT_FOR_USAGE_3,
-                    this@ModuleFastExp
-                )
-                RotationManager.serverRotation.pitch > 85f
+                Rotate.rotations.rotateTo(pitch = 90f, priority = Priority.IMPORTANT_FOR_USAGE_3, tolerance = 5f)
+                    .isMetByServer
             }
+            RotationManager.serverRotation.pitch
+        } else {
+            90f
         }
 
-        itemsToThrow += throwMode.activeChoice.nextTickItems()
+        itemsToThrow += throwMode.activeMode.nextTickItems()
         val times = itemsToThrow.toInt()
         itemsToThrow -= times
 
-        val pitch = if (Rotate.enabled) RotationManager.serverRotation.pitch else 90f
         repeat(times) {
             useHotbarSlotOrOffhand(
-                slot,
+                slot.value,
                 slotResetDelay.random(),
-                pitch = pitch
+                xRot = pitch
             )
         }
 
@@ -256,7 +255,7 @@ object ModuleFastExp : ClientModule(
             player.getItemBySlot(EquipmentSlot.LEGS),
             player.getItemBySlot(EquipmentSlot.FEET),
             // an item in the other hand, not holding the exp bottle could also get repaired
-            if (slot == OffHandSlot) {
+            if (slot.isOffHand) {
                 player.getItemBySlot(EquipmentSlot.MAINHAND)
             } else {
                 player.getItemBySlot(EquipmentSlot.OFFHAND)

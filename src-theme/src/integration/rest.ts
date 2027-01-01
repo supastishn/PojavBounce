@@ -1,16 +1,21 @@
 import {REST_BASE} from "./host";
 import type {
     Account,
+    ModuleCategory,
+    Alignment,
     Browser,
     ClientInfo,
     ClientUpdate,
-    HudComponent,
+    ClientUser,
     ConfigurableSetting,
+    ConnectionDetails,
     FileSelectDialog,
     FileSelectResult,
     GameWindow,
     GeneratorResult,
     HitResult,
+    HudComponent,
+    HudComponentCatalogEntry,
     Metadata,
     MinecraftKeybind,
     Module,
@@ -20,6 +25,7 @@ import type {
     Protocol,
     Proxy,
     RegistryItem,
+    RegistryRelation,
     Server,
     Session,
     Theme,
@@ -27,7 +33,8 @@ import type {
     World
 } from "./types";
 import type {PlayerInventory} from "./events";
-import {isLoggingIn} from "../routes/menu/altmanager/altmanager_store";
+import {trackLogin} from "../routes/menu/altmanager/altmanager_store";
+import {replace} from "svelte-spa-router";
 
 const API_BASE = `${REST_BASE}/api/v1`;
 
@@ -41,6 +48,13 @@ export async function getMetadata(): Promise<Metadata> {
 export async function getModules(): Promise<Module[]> {
     const response = await fetch(`${API_BASE}/client/modules`);
     const data: [Module] = await response.json();
+
+    return data;
+}
+
+export async function getCategories(): Promise<ModuleCategory[]> {
+    const response = await fetch(`${API_BASE}/client/modules/categories`);
+    const data: [ModuleCategory] = await response.json();
 
     return data;
 }
@@ -82,6 +96,23 @@ export async function getSpooferSettings(): Promise<ConfigurableSetting> {
 
 export async function setSpooferSettings(settings: ConfigurableSetting) {
     await fetch(`${API_BASE}/client/spoofer`, {
+        method: "PUT",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify(settings)
+    });
+}
+
+export async function getGlobalSettings(): Promise<ConfigurableSetting> {
+    const response = await fetch(`${API_BASE}/client/global`);
+    const data = await response.json();
+
+    return data;
+}
+
+export async function setGlobalSettings(settings: ConfigurableSetting) {
+    await fetch(`${API_BASE}/client/global`, {
         method: "PUT",
         headers: {
             "Content-Type": "application/json"
@@ -193,6 +224,12 @@ export async function getRegistryItems(name: string): Promise<Record<string, Reg
     return data;
 }
 
+export async function getRegistryGroups(name: string): Promise<Record<string, RegistryRelation>> {
+    const response = await fetch(`${API_BASE}/client/registry/${name}/groups`);
+
+    return response.ok ? await response.json() : {};
+}
+
 export async function getSession(): Promise<Session> {
     const response = await fetch(`${API_BASE}/client/session`);
     const data: Session = await response.json();
@@ -200,8 +237,8 @@ export async function getSession(): Promise<Session> {
     return data;
 }
 
-export async function browse(target: string) {
-    await fetch(`${API_BASE}/client/browse`, {
+export async function openLink(target: string) {
+    await fetch(`${API_BASE}/client/openLink`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
@@ -242,8 +279,30 @@ export async function deleteScreen() {
     });
 }
 
+export async function keepScreenEscape(name: string, keep: boolean) {
+    await fetch(`${API_BASE}/client/screen/escape`, {
+        method: "PUT",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({name, keep})
+    });
+}
+
 export async function getServers(): Promise<Server[]> {
     const response = await fetch(`${API_BASE}/client/servers`);
+    const data: Server[] = await response.json();
+
+    return data;
+}
+
+export async function getLanServers(): Promise<Server[]> {
+    const response = await fetch(`${API_BASE}/client/servers/lan`);
+
+    if (!response.ok) {
+        return [];
+    }
+
     const data: Server[] = await response.json();
 
     return data;
@@ -259,6 +318,18 @@ export async function connectToServer(address: string) {
     });
 }
 
+export async function getConnectionDetails(): Promise<ConnectionDetails | null> {
+    const response = await fetch(`${API_BASE}/client/connection`);
+
+    if (response.status !== 200) {
+        return null;
+    }
+
+    const data: ConnectionDetails = await response.json();
+
+    return data;
+}
+
 export async function removeServer(id: number) {
     await fetch(`${API_BASE}/client/servers/remove`, {
         method: "DELETE",
@@ -269,13 +340,13 @@ export async function removeServer(id: number) {
     });
 }
 
-export async function addServer(name: string, address: string, serverResourcePacks: string) {
+export async function addServer(name: string, address: string, resourcePackPolicy: string) {
     await fetch(`${API_BASE}/client/servers/add`, {
         method: "PUT",
         headers: {
             "Content-Type": "application/json"
         },
-        body: JSON.stringify({name, address, serverResourcePacks})
+        body: JSON.stringify({name, address, resourcePackPolicy})
     });
 }
 
@@ -324,10 +395,9 @@ export async function setSelectedProtocol(protocol: Protocol) {
 }
 
 export async function restoreSession() {
-    isLoggingIn.set(true);
-    await fetch(`${API_BASE}/client/account/restore`, {
+    await trackLogin(fetch(`${API_BASE}/client/account/restore`, {
         method: "POST",
-    }).finally(() => isLoggingIn.set(false));
+    }));
 }
 
 export async function orderAccounts(order: number[]) {
@@ -371,15 +441,48 @@ export async function addAlteningAccount(token: string) {
     });
 }
 
-export async function addMicrosoftAccount() {
-    await fetch(`${API_BASE}/client/accounts/new/microsoft`, {
+export async function addMicrosoftAccountWebView() {
+    await fetch(`${API_BASE}/client/accounts/new/microsoft/webview`, {
         method: "POST",
     });
 }
 
-export async function addMicrosoftAccountCopyUrl() {
-    await fetch(`${API_BASE}/client/accounts/new/microsoft/clipboard`, {
+export async function addMicrosoftAccountDeviceCode() {
+    await fetch(`${API_BASE}/client/accounts/new/microsoft/device-code`, {
         method: "POST",
+    });
+}
+
+export async function addMicrosoftAccountDeviceCodeCopyUrl() {
+    await fetch(`${API_BASE}/client/accounts/new/microsoft/device-code/clipboard`, {
+        method: "POST",
+    });
+}
+
+export async function addMicrosoftAccountCredentials(email: string, password: string) {
+    await fetch(`${API_BASE}/client/accounts/new/microsoft/credentials`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({email, password})
+    });
+}
+
+export async function addMicrosoftAccountCookieFile(filePath: string) {
+    await fetch(`${API_BASE}/client/accounts/new/microsoft/cookie`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({filePath})
+    });
+}
+
+export async function addMicrosoftAccountCookieContent(fileName: string, content: Blob) {
+    await fetch(`${API_BASE}/client/accounts/new/microsoft/cookie?fileName=${encodeURIComponent(fileName)}`, {
+        method: "POST",
+        body: content
     });
 }
 
@@ -414,36 +517,33 @@ export async function removeAccount(id: number) {
 }
 
 export async function loginToAccount(id: number) {
-    isLoggingIn.set(true);
-    await fetch(`${API_BASE}/client/account/login`, {
+    await trackLogin(fetch(`${API_BASE}/client/account/login`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
         body: JSON.stringify({id})
-    }).finally(() => isLoggingIn.set(false));
+    }));
 }
 
 export async function directLoginToCrackedAccount(username: string, online: boolean) {
-    isLoggingIn.set(true);
-    await fetch(`${API_BASE}/client/account/login/cracked`, {
+    await trackLogin(fetch(`${API_BASE}/client/account/login/cracked`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
         body: JSON.stringify({username, online})
-    }).finally(() => isLoggingIn.set(false));
+    }));
 }
 
 export async function directLoginToSessionAccount(token: string) {
-    isLoggingIn.set(true);
-    await fetch(`${API_BASE}/client/account/login/session`, {
+    await trackLogin(fetch(`${API_BASE}/client/account/login/session`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
         body: JSON.stringify({token})
-    }).finally(() => isLoggingIn.set(false));
+    }));
 }
 
 export async function getAccounts(): Promise<Account[]> {
@@ -507,8 +607,13 @@ export async function checkProxy(id: number) {
     });
 }
 
-export async function getCurrentProxy(): Promise<Proxy> {
+export async function getCurrentProxy(): Promise<Proxy | null> {
     const response = await fetch(`${API_BASE}/client/proxy`);
+
+    if (response.status !== 200) {
+        return null;
+    }
+
     const data: Proxy = await response.json();
 
     return data;
@@ -540,23 +645,23 @@ export async function setProxyFavorite(id: number, favorite: boolean) {
     }
 }
 
-export async function addProxy(host: string, port: number, username: string, password: string, type: string, forwardAuthentication: boolean) {
+export async function addProxy(host: string, port: number, username: string, password: string, type: string, forwardAuthentication: boolean, proxyResourcePacks: boolean, proxyDns: boolean) {
     await fetch(`${API_BASE}/client/proxies/add`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
-        body: JSON.stringify({host, port, username, password, type, forwardAuthentication})
+        body: JSON.stringify({host, port, username, password, type, forwardAuthentication, proxyResourcePacks, proxyDns})
     });
 }
 
-export async function editProxy(id: number, host: string, port: number, username: string, password: string, type: string, forwardAuthentication: boolean) {
+export async function editProxy(id: number, host: string, port: number, username: string, password: string, type: string, forwardAuthentication: boolean, proxyResourcePacks: boolean, proxyDns: boolean) {
     await fetch(`${API_BASE}/client/proxies/edit`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
-        body: JSON.stringify({id, host, port, username, password, type, forwardAuthentication})
+        body: JSON.stringify({id, host, port, username, password, type, forwardAuthentication, proxyResourcePacks, proxyDns})
     })
 }
 
@@ -593,6 +698,16 @@ export async function getGameWindow(): Promise<GameWindow> {
     return data;
 }
 
+export async function setHudEditorSelected(selected: boolean): Promise<void> {
+    await fetch(`${API_BASE}/client/hud-editor`, {
+        method: "PUT",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({selected})
+    });
+}
+
 /**
  * @param id Use the ID from [getMetadata].
  */
@@ -607,6 +722,65 @@ export async function getTheme(id: string): Promise<Theme> {
 export async function getComponents(id: string): Promise<HudComponent[]> {
     const response = await fetch(`${API_BASE}/client/components/${id}`);
     return await response.json();
+}
+
+export async function getNativeComponents(): Promise<HudComponent[]> {
+    const response = await fetch(`${API_BASE}/client/components/native`);
+    return await response.json();
+}
+
+export async function getComponentCatalog(id: string): Promise<HudComponentCatalogEntry[]> {
+    const response = await fetch(`${API_BASE}/client/components/${id}/catalog`);
+    return await response.json();
+}
+
+export async function addComponent(id: string): Promise<void> {
+    const response = await fetch(`${API_BASE}/client/components/${id}`, {
+        method: "POST"
+    });
+
+    if (!response.ok) {
+        throw new Error("Failed to add HUD component");
+    }
+}
+
+export async function setComponentAlignment(id: string, alignment: Alignment): Promise<void> {
+    await fetch(`${API_BASE}/client/components/${id}/alignment`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify(alignment)
+    });
+}
+
+export async function bringComponentToFront(id: string): Promise<number> {
+    const response = await fetch(`${API_BASE}/client/components/${id}/z-index`, {
+        method: "POST"
+    });
+
+    const data: { zIndex: number } = await response.json();
+    return data.zIndex;
+}
+
+export async function getComponentSettings(id: string): Promise<ConfigurableSetting> {
+    const response = await fetch(`${API_BASE}/client/components/${id}/settings`);
+    return await response.json();
+}
+
+export function getComponentFileUrl(id: string, cacheKey?: string): string {
+    const url = `${API_BASE}/client/components/${id}/file`;
+    return cacheKey === undefined ? url : `${url}?v=${encodeURIComponent(cacheKey)}`;
+}
+
+export async function setComponentSettings(id: string, settings: ConfigurableSetting): Promise<void> {
+    await fetch(`${API_BASE}/client/components/${id}/settings`, {
+        method: "PUT",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify(settings)
+    });
 }
 
 export async function getClientInfo(): Promise<ClientInfo> {
@@ -631,6 +805,12 @@ export async function reconnectToServer() {
 
 export async function toggleBackgroundShaderEnabled() {
     await fetch(`${API_BASE}/client/shader`, {
+        method: "POST",
+    });
+}
+
+export async function toggleBasicMode() {
+    await fetch(`${API_BASE}/client/basic-mode`, {
         method: "POST",
     });
 }
@@ -691,13 +871,49 @@ export async function randomUsername(): Promise<string> {
     return data.name;
 }
 
+let lastTypingState: boolean | null = null;
+
 export async function setTyping(typing: boolean) {
+    if (typing === lastTypingState) return;
+    lastTypingState = typing;
     await fetch(`${API_BASE}/client/typing`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
         },
         body: JSON.stringify({typing})
+    });
+}
+
+export async function getClientUser(): Promise<ClientUser | null> {
+    const response = await fetch(`${API_BASE}/client/user`);
+
+    if (!response.ok) {
+        if (response.status === 401) {
+            return null;
+        }
+        throw new Error(`Failed to get client user: ${response.status} ${response.statusText}`);
+    }
+
+    const data: ClientUser = await response.json();
+    return data;
+}
+
+export async function loginClientUser() {
+    await fetch(`${API_BASE}/client/user/login`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        }
+    });
+}
+
+export async function logoutClientUser() {
+    await fetch(`${API_BASE}/client/user/logout`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        }
     });
 }
 

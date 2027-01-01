@@ -18,21 +18,20 @@
  */
 package net.ccbluex.liquidbounce.utils.aiming
 
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.features.module.ClientModule
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
+import net.ccbluex.liquidbounce.utils.network.MovePacketType
 import java.util.function.BooleanSupplier
 
 sealed class RotationMode(
     name: String,
-    private val configurable: ChoiceConfigurable<RotationMode>,
-    val module: ClientModule,
-) : Choice(name), MinecraftShortcuts {
+    private val modeValueGroup: ModeValueGroup<RotationMode>,
+    val eventListener: EventListener,
+) : Mode(name), MinecraftShortcuts {
 
     /**
      * Already sends the packet on post-move.
@@ -52,78 +51,80 @@ sealed class RotationMode(
 
     abstract fun rotate(rotation: Rotation, isFinished: BooleanSupplier, onFinished: Runnable)
 
-    override val parent: ChoiceConfigurable<*>
-        get() = configurable
+    protected fun afterMovementPacket(task: Runnable) {
+        if (instant) {
+            task.run()
+            return
+        }
+
+        PostRotationExecutor.addTask(eventListener, postMove, task = task)
+    }
+
+    override val parent: ModeValueGroup<*>
+        get() = modeValueGroup
 
 }
 
 class NormalRotationMode(
-    configurable: ChoiceConfigurable<RotationMode>,
-    module: ClientModule,
+    modeValueGroup: ModeValueGroup<RotationMode>,
+    eventListener: EventListener,
     val priority: Priority = Priority.IMPORTANT_FOR_USAGE_2,
 
     // some modules might want to aim even tho it was instantly executed because the player's rotation should not
     // snap back as the same rotation might be needed for the next action
     private val aimAfterInstantAction: Boolean = false
-) : RotationMode("Normal", configurable, module) {
+) : RotationMode("Normal", modeValueGroup, eventListener) {
 
-    val rotations = tree(RotationsConfigurable(this))
+    val rotations = tree(RotationsValueGroup(this))
     val ignoreOpenInventory by boolean("IgnoreOpenInventory", true)
 
     override fun rotate(rotation: Rotation, isFinished: BooleanSupplier, onFinished: Runnable) {
         if (instant && isFinished.asBoolean) {
             onFinished.run()
             if (aimAfterInstantAction) {
-                mc.execute {
-                    RotationManager.setRotationTarget(rotation, !ignoreOpenInventory, rotations, priority, module)
-                }
+                rotations.rotateTo(rotation, priority, considerInventory = !ignoreOpenInventory)
             }
 
             return
         }
 
-        mc.execute {
-            RotationManager.setRotationTarget(
-                rotation,
-                considerInventory = !ignoreOpenInventory,
-                configurable = rotations,
-                provider = module,
-                priority = priority,
-                whenReached = RestrictedSingleUseAction(canExecute = isFinished, action = {
-                    PostRotationExecutor.addTask(module, postMove, task = onFinished, priority = true)
-                })
-            )
+        rotations.rotateTo(rotation, priority, considerInventory = !ignoreOpenInventory) {
+            val isReached = isFinished.asBoolean
+            if (isReached) {
+                PostRotationExecutor.addTask(eventListener, postMove, task = onFinished, priority = true)
+            }
+            isReached
         }
     }
 
 }
 
-class NoRotationMode(configurable: ChoiceConfigurable<RotationMode>, module: ClientModule)
-    : RotationMode("None", configurable, module) {
+class NoRotationMode(modeValueGroup: ModeValueGroup<RotationMode>, eventListener: EventListener)
+    : RotationMode("None", modeValueGroup, eventListener) {
 
     val send by boolean("SendRotationPacket", false)
 
     override fun rotate(rotation: Rotation, isFinished: BooleanSupplier, onFinished: Runnable) {
         fun task() {
             if (send) {
-                val fixedRotation = rotation.normalize()
-                network.send(
-                    ServerboundMovePlayerPacket.Rot(
-                        fixedRotation.yaw, fixedRotation.pitch, player.onGround(),
-                        player.horizontalCollision
-                    )
-                )
+                network.send(MovePacketType.LOOK_AND_ON_GROUND.generatePacket(rotation.normalize()))
             }
 
             onFinished.run()
         }
 
-        if (instant) {
-            task()
-            return
-        }
+        afterMovementPacket(::task)
+    }
 
-        PostRotationExecutor.addTask(module, postMove) { task() }
+}
+
+class CrosshairRotationMode(modeValueGroup: ModeValueGroup<RotationMode>, eventListener: EventListener)
+    : RotationMode("Crosshair", modeValueGroup, eventListener) {
+
+    override fun rotate(rotation: Rotation, isFinished: BooleanSupplier, onFinished: Runnable) = afterMovementPacket {
+        if (isFinished.asBoolean) {
+            onFinished.run()
+        }
     }
 
 }

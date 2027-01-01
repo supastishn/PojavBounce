@@ -19,19 +19,52 @@
 package net.ccbluex.liquidbounce.event
 
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
-import net.ccbluex.liquidbounce.event.events.GameTickEvent
+import net.ccbluex.liquidbounce.LiquidBounce.CLIENT_NAME
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
+import net.minecraft.ReportedException
+import org.slf4j.LoggerFactory
 import java.util.function.BooleanSupplier
 import java.util.function.IntPredicate
 import java.util.function.Predicate
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.time.TimeSource
 
-typealias SuspendableEventHandler<T> = suspend CoroutineScope.(T) -> Unit
+/**
+ * A queue of callbacks advanced once per tick.
+ *
+ * Suspension helpers use the ticker in their coroutine context, or [CoroutineTicker] when there is none.
+ */
+interface Ticker : CoroutineContext.Element {
 
-object CoroutineTicker : EventListener {
+    /**
+     * Registers a task to be ticked.
+     *
+     * @param task The callback to be run from next tick. It will be removed once returns true.
+     */
+    fun register(task: BooleanSupplier)
+
+    fun tick()
+
+    override val key: CoroutineContext.Key<*>
+        get() = Key
+
+    companion object Key : CoroutineContext.Key<Ticker>
+}
+
+internal val CoroutineContext.ticker: Ticker
+    get() = this[Ticker] ?: CoroutineTicker
+
+object CoroutineTicker : Ticker {
+
+    private val logger = LoggerFactory.getLogger("$CLIENT_NAME/CoroutineTicker")
+
+    // Tracks nested Minecraft.tick() calls. Only the outermost tick may advance coroutine waiters.
+    private var minecraftTickDepth = 0
 
     // Running callbacks
     private val runningList = ReferenceArrayList<BooleanSupplier>()
@@ -39,25 +72,50 @@ object CoroutineTicker : EventListener {
     // Next tick callbacks
     private val pendingList = ReferenceArrayList<BooleanSupplier>()
 
+    fun beginMinecraftTick() {
+        minecraftTickDepth++
+    }
+
+    fun endMinecraftTick() {
+        if (minecraftTickDepth <= 0) {
+            logger.warn("CoroutineTicker minecraftTickDepth underflow")
+            minecraftTickDepth = 0
+            return
+        }
+
+        minecraftTickDepth--
+    }
+
     /**
      * Registers a task to be ticked.
      *
      * @param task The callback to be run from next tick. It will be removed once returns true.
      */
-    fun register(task: BooleanSupplier) {
+    override fun register(task: BooleanSupplier) {
         mc.execute { pendingList.add(task) }
     }
 
     /**
-     * We want it to run before everything else, so we set the priority to [FIRST_PRIORITY]
-     * This is because we want to tick the existing tasks before new ones are added and might be ticked
-     * in the same tick
+     * We want it to run before everything else, this is because we want to tick the existing tasks before
+     * new ones are added and might be ticked in the same tick
      */
-    @Suppress("unused")
-    private val taskTicker = handler<GameTickEvent>(priority = FIRST_PRIORITY) {
+    override fun tick() {
+        if (minecraftTickDepth > 1) {
+            return
+        }
+
         runningList.addAll(pendingList)
         pendingList.clear()
-        runningList.removeIf(Predicate(BooleanSupplier::getAsBoolean))
+        runningList.removeIf(Predicate {
+            try {
+                it.asBoolean
+            } catch (e: ReportedException) {
+                throw e
+            } catch (e: Throwable) {
+                logger.error("Unhandled exception thrown by callback", e)
+                false
+            }
+        })
     }
 
 }
@@ -72,24 +130,55 @@ object CoroutineTicker : EventListener {
  * - `tickUntil { true }` --> `1`
  * - `tickUntil { it >= 2 }` --> `2`
  *
+ * Exceptions thrown by [stopAt] are delivered to the waiting coroutine.
+ *
+ * What the run [requires] is checked each tick before [stopAt]; when it fails,
+ * [stopAt] is not called again and the run ends here.
+ *
  * @param stopAt the callback of elapsed ticks. Will be called on game tick.
  * @return the times of [stopAt] to be executed (equals to elapsed ticks)
  */
 suspend fun tickUntil(
     stopAt: IntPredicate,
-): Int = suspendCancellableCoroutine { continuation ->
-    var elapsedTicks = 0
-    CoroutineTicker.register {
-        when {
-            !continuation.isActive -> true
-            stopAt.test(++elapsedTicks) -> {
-                continuation.resume(elapsedTicks)
-                true
-            }
-
-            else -> false
-        }
+): Int {
+    val context = currentCoroutineContext()
+    return suspendCancellableCoroutine { continuation ->
+        context.ticker.register(TickUntilCallback(continuation, context.activeGuards(), stopAt))
     }
+}
+
+private class TickUntilCallback(
+    private val continuation: CancellableContinuation<Int>,
+    private val guards: Guards?,
+    private val stopAt: IntPredicate,
+) : BooleanSupplier {
+    private var elapsedTicks = 0
+
+    override fun getAsBoolean(): Boolean {
+        if (!continuation.isActive) {
+            return true
+        }
+
+        val finished = try {
+            val broken = guards?.broken()
+            if (broken != null) {
+                continuation.resumeWithException(broken)
+                return true
+            }
+            stopAt.test(++elapsedTicks)
+        } catch (e: Throwable) {
+            continuation.resumeWithException(e)
+            return true
+        }
+
+        if (finished) {
+            continuation.resume(elapsedTicks)
+        }
+        return finished
+    }
+
+    override fun toString(): String =
+        "TickUntilCallback(elapsedTicks=$elapsedTicks, continuation=$continuation, stopAt=$stopAt)"
 }
 
 /**
@@ -120,9 +209,14 @@ suspend fun waitTicks(ticks: Int) {
 }
 
 /**
- * Waits a fixed amount of seconds on tick level before continuing.
- * Re-entry at the game tick.
- *
- * Note: When TPS is not 20, this won't be actual `seconds`.
+ * Waits [millis] of real time, however long the ticks take, before continuing.
+ * Re-entry at the game tick, as with every wait here.
  */
-suspend fun waitSeconds(seconds: Int) = waitTicks(seconds * 20)
+suspend fun waitMillis(millis: Int) {
+    if (millis <= 0) {
+        return
+    }
+
+    val start = TimeSource.Monotonic.markNow()
+    tickUntil { start.elapsedNow().inWholeMilliseconds >= millis }
+}

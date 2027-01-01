@@ -18,11 +18,11 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement.speed
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
-import net.ccbluex.liquidbounce.features.misc.HideAppearance.isDestructed
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.features.misc.SelfDestruct.isDestructed
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsJump
@@ -32,24 +32,26 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.speed.ModuleSpe
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.ModuleSpeed.OnlyOnPotionEffect.potionEffects
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.SpeedCustom
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.SpeedLegitHop
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.SpeedPiercingAttack
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.SpeedSpeedYPort
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.blocksmc.SpeedBlocksMC
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.grim.SpeedGrimCollide
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.hylex.SpeedHylexGround
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.hylex.SpeedHylexLowHop
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.blocksmc.SpeedBlocksMC20241123
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.grim.SpeedGrim2373
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.hylex.SpeedHylex20241117Ground
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.hylex.SpeedHylex20241117
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.intave.SpeedIntave14
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.intave.SpeedIntave14Fast
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.matrix.SpeedMatrix7
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.ncp.SpeedNCP
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.sentinel.SpeedSentinelDamage
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.cubecraft.SpeedCubeCraft20240630
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.spartan.SpeedSpartanV4043
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.spartan.SpeedSpartanV4043FastFall
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.verus.SpeedVerusB3882
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.vulcan.SpeedVulcan286
 import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.vulcan.SpeedVulcan288
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.vulcan.SpeedVulcanGround286
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.watchdog.SpeedHypixelBHop
-import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.watchdog.SpeedHypixelLowHop
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.vulcan.SpeedVulcan286Ground
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.watchdog.SpeedHypixel20231212
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.watchdog.SpeedHypixel20250125
+import net.ccbluex.liquidbounce.features.module.modules.movement.speed.modes.rewound.SpeedRewound
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.utils.client.inGame
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
@@ -62,51 +64,50 @@ import java.util.function.BooleanSupplier
  */
 object ModuleSpeed : ClientModule("Speed", ModuleCategories.MOVEMENT) {
 
-    init {
-        enableLock()
-    }
-
     /**
      * Initialize speeds choices independently
      *
      * This is useful for the `OnlyOnPotionEffect` choice, which has its own set of modes
      */
-    private fun initializeSpeeds(configurable: ChoiceConfigurable<*>) = arrayOf(
-        SpeedLegitHop(configurable),
-        SpeedCustom(configurable),
-        SpeedSpeedYPort(configurable),
+    private fun initializeSpeeds(modeValueGroup: ModeValueGroup<*>) = arrayOf(
+        SpeedLegitHop(modeValueGroup),
+        SpeedCustom(modeValueGroup),
+        SpeedSpeedYPort(modeValueGroup),
+        SpeedPiercingAttack(modeValueGroup),
 
-        SpeedVerusB3882(configurable),
+        SpeedVerusB3882(modeValueGroup),
 
-        SpeedHypixelBHop(configurable),
-        SpeedHypixelLowHop(configurable),
+        SpeedHypixel20231212(modeValueGroup),
+        SpeedHypixel20250125(modeValueGroup),
 
-        SpeedSpartanV4043(configurable),
-        SpeedSpartanV4043FastFall(configurable),
+        SpeedSpartanV4043(modeValueGroup),
+        SpeedSpartanV4043FastFall(modeValueGroup),
 
-        SpeedSentinelDamage(configurable),
+        SpeedCubeCraft20240630(modeValueGroup),
 
-        SpeedVulcan286(configurable),
-        SpeedVulcan288(configurable),
-        SpeedVulcanGround286(configurable),
-        SpeedGrimCollide(configurable),
+        SpeedVulcan286(modeValueGroup),
+        SpeedVulcan288(modeValueGroup),
+        SpeedVulcan286Ground(modeValueGroup),
+        SpeedGrim2373(modeValueGroup),
 
-        SpeedNCP(configurable),
+        SpeedNCP(modeValueGroup),
 
-        SpeedIntave14(configurable),
-        SpeedIntave14Fast(configurable),
+        SpeedIntave14(modeValueGroup),
+        SpeedIntave14Fast(modeValueGroup),
 
-        SpeedHylexLowHop(configurable),
-        SpeedHylexGround(configurable),
+        SpeedHylex20241117(modeValueGroup),
+        SpeedHylex20241117Ground(modeValueGroup),
 
-        SpeedBlocksMC(configurable),
+        SpeedBlocksMC20241123(modeValueGroup),
 
-        SpeedMatrix7(configurable)
+        SpeedMatrix7(modeValueGroup),
+
+        SpeedRewound(modeValueGroup)
     )
 
     val modes = choices("Mode", 0, this::initializeSpeeds).apply(::tagBy)
 
-    private val notCondition by multiEnumChoice("Not", NotCondition.DURING_SCAFFOLD)
+    private val notCondition by multiEnumChoice("Not", NotCondition.SCAFFOLD)
 
     private val avoidEdgeBump by boolean("AvoidEdgeBump", true)
 
@@ -125,7 +126,7 @@ object ModuleSpeed : ClientModule("Speed", ModuleCategories.MOVEMENT) {
                 !(super.running || ModuleScaffold.running && ModuleScaffold.autoSpeed) -> false
                 !passesRequirements() -> false
                 OnlyInCombat.enabled && CombatManager.isInCombat -> false
-                OnlyOnPotionEffect.enabled && potionEffects.activeChoice.checkPotionEffects() -> false
+                OnlyOnPotionEffect.enabled && potionEffects.activeMode.checkPotionEffects() -> false
                 else -> true
             }
         }
@@ -133,12 +134,12 @@ object ModuleSpeed : ClientModule("Speed", ModuleCategories.MOVEMENT) {
     private fun passesRequirements() = when {
         // DO NOT REMOVE - PLAYER COULD BE NULL!
         !inGame || isDestructed -> false
-        else -> notCondition.all { it.testCondition.asBoolean }
+        else -> !notCondition.any { it.condition.asBoolean }
     }
 
-    private object OnlyInCombat : ToggleableConfigurable(this, "OnlyInCombat", false) {
+    private object OnlyInCombat : ToggleableValueGroup(this, "OnlyInCombat", false) {
 
-        val modes = choices(this, "Mode", activeIndex = 0, ModuleSpeed::initializeSpeeds)
+        val modes = modes(this, "Mode", activeIndex = 0, ModuleSpeed::initializeSpeeds)
 
         /**
          * Controls [modes] activation state.
@@ -152,16 +153,16 @@ object ModuleSpeed : ClientModule("Speed", ModuleCategories.MOVEMENT) {
 
     }
 
-    private object OnlyOnPotionEffect : ToggleableConfigurable(this, "OnlyOnPotionEffect", false) {
+    private object OnlyOnPotionEffect : ToggleableValueGroup(this, "OnlyOnPotionEffect", false) {
 
-        val potionEffects = choices(
+        val potionEffects = modes(
             this,
             "PotionEffect",
-            SpeedPotionEffectChoice,
-            arrayOf(SpeedPotionEffectChoice, SlownessPotionEffectChoice, BothEffectsChoice)
+            SpeedPotionEffectMode,
+            arrayOf(SpeedPotionEffectMode, SlownessPotionEffectMode, BothEffectsMode)
         )
 
-        val modes = choices(this, "Mode", activeIndex = 0, ModuleSpeed::initializeSpeeds)
+        val modes = modes(this, "Mode", activeIndex = 0, ModuleSpeed::initializeSpeeds)
 
         /**
          * Controls [modes] activation state.
@@ -170,13 +171,13 @@ object ModuleSpeed : ClientModule("Speed", ModuleCategories.MOVEMENT) {
             get() = when {
                 !inGame || isDestructed -> false
                 !ModuleSpeed.enabled || !this.enabled || !passesRequirements() -> false
-                else -> potionEffects.activeChoice.checkPotionEffects()
+                else -> potionEffects.activeMode.checkPotionEffects()
             }
 
     }
 
-    abstract class PotionEffectChoice(name: String) : Choice(name) {
-        override val parent: ChoiceConfigurable<PotionEffectChoice>
+    abstract class PotionEffectMode(name: String) : Mode(name) {
+        override val parent: ModeValueGroup<PotionEffectMode>
             get() = potionEffects
 
         abstract fun checkPotionEffects(): Boolean
@@ -197,17 +198,13 @@ object ModuleSpeed : ClientModule("Speed", ModuleCategories.MOVEMENT) {
 
     @Suppress("unused")
     private enum class NotCondition(
-        override val choiceName: String,
-        val testCondition: BooleanSupplier
-    ) : NamedChoice {
-        WHILE_USING_ITEM("WhileUsingItem", {
-            !player.isUsingItem
-        }),
-        DURING_SCAFFOLD("DuringScaffold", {
-            !(ModuleScaffold.running || ModuleFly.running)
-        }),
-        WHILE_SNEAKING("WhileSneaking", {
-            !player.isShiftKeyDown
-        })
+        override val tag: String,
+        val condition: BooleanSupplier
+    ) : Tagged {
+        USING_ITEM("WhileUsingItem", { player.isUsingItem }),
+        SCAFFOLD("DuringScaffold", { ModuleScaffold.running || ModuleFly.running }),
+        SNEAKING("WhileSneaking", { player.isShiftKeyDown }),
+        FALL_FLYING("IsFallFlying", { player.isFallFlying }),
+        IN_LIQUID("IsInLiquid", { player.isInLiquid }),
     }
 }

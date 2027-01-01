@@ -18,12 +18,10 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world.packetmine.mode
 
-import it.unimi.dsi.fastutil.ints.IntObjectImmutablePair
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.MineTarget
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.ModulePacketMine
+import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
-import net.minecraft.world.InteractionHand
-import net.minecraft.world.item.ItemStack
 
 object ImmediateMineMode : MineMode("Immediate", canManuallyChange = false, canAbort = false) {
 
@@ -39,17 +37,17 @@ object ImmediateMineMode : MineMode("Immediate", canManuallyChange = false, canA
                 sequence,
             )
         }
-        ModulePacketMine.swingMode.swing(InteractionHand.MAIN_HAND)
+        ModulePacketMine.swingMode.attackSwing()
     }
 
     override fun finish(mineTarget: MineTarget) {
         if (!waitForConfirm) {
             mineTarget.finished = true
-            ModulePacketMine._resetTarget()
+            ModulePacketMine.resetTarget()
         }
     }
 
-    override fun shouldUpdate(mineTarget: MineTarget, slot: IntObjectImmutablePair<ItemStack>?): Boolean {
+    override fun shouldUpdate(mineTarget: MineTarget, slot: HotbarItemSlot?): Boolean {
         return mineTarget.progress < ModulePacketMine.breakDamage
     }
 

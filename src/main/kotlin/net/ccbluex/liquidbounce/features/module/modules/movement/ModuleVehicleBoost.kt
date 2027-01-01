@@ -18,7 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement
 
-import net.ccbluex.liquidbounce.event.tickHandler
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
+import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.minecraft.world.phys.Vec3
@@ -32,27 +33,21 @@ import kotlin.math.sin
  */
 object ModuleVehicleBoost : ClientModule("VehicleBoost", ModuleCategories.MOVEMENT) {
 
-    init {
-        enableLock()
-    }
-
     private var horizontalSpeed by float("HorizontalSpeed", 2f, 0.1f..10f)
     private var verticalSpeed by float("VerticalSpeed", 1f, 0.1f..5f)
     private var wasInVehicle = false
 
-    val repeatable = tickHandler {
+    val repeatable = handler<GameTickEvent> {
         val isInVehicle = player.isPassenger
 
         if (wasInVehicle && !isInVehicle) {
             val angle = Math.toRadians(player.yRot.toDouble())
 
             // Boost player
-            player.setDeltaMovement(
-                Vec3(
-                    -sin(angle) * horizontalSpeed.toDouble(),
-                    verticalSpeed.toDouble(),
-                    cos(angle) * horizontalSpeed.toDouble()
-                )
+            player.deltaMovement = Vec3(
+                -sin(angle) * horizontalSpeed.toDouble(),
+                verticalSpeed.toDouble(),
+                cos(angle) * horizontalSpeed.toDouble()
             )
         }
 

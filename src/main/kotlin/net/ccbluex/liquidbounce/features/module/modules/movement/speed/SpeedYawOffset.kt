@@ -18,22 +18,21 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement.speed
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 
 /**
  * Makes you go faster by strategically strafing
  */
-object SpeedYawOffset : ToggleableConfigurable(ModuleSpeed, "YawOffset", false) {
+object SpeedYawOffset : ToggleableValueGroup(ModuleSpeed, "YawOffset", false) {
 
     private val yawOffsetMode by enumChoice("YawOffsetMode", YawOffsetMode.AIR)
-    private val rotationsConfigurable = RotationsConfigurable(this)
+    private val rotations = RotationsValueGroup(this)
 
     private var yaw = 0f
 
@@ -45,13 +44,7 @@ object SpeedYawOffset : ToggleableConfigurable(ModuleSpeed, "YawOffset", false) 
             YawOffsetMode.CONSTANT -> constantYawOffset()
         }
 
-        val rotation = Rotation(player.yRot - yaw, player.xRot)
-
-        RotationManager.setRotationTarget(
-            rotationsConfigurable.toRotationTarget(rotation),
-            Priority.NOT_IMPORTANT,
-            ModuleSpeed
-        )
+        rotations.rotateTo(Rotation(player.yRot - yaw, player.xRot), Priority.NOT_IMPORTANT)
     }
 
     private fun groundYawOffset(): Float {
@@ -100,7 +93,7 @@ object SpeedYawOffset : ToggleableConfigurable(ModuleSpeed, "YawOffset", false) 
         return 0f
     }
 
-    private enum class YawOffsetMode(override val choiceName: String) : NamedChoice {
+    private enum class YawOffsetMode(override val tag: String) : Tagged {
         GROUND("Ground"),
         AIR("Air"),
         CONSTANT("Constant")

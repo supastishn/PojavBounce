@@ -18,17 +18,22 @@
  */
 package net.ccbluex.liquidbounce.utils.client
 
-import net.ccbluex.fastutil.objectRBTreeSetOf
+import com.mojang.brigadier.suggestion.Suggestions
 import net.ccbluex.liquidbounce.api.thirdparty.IpInfoApi
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.DisconnectEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.ServerConnectEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.waitMatchesWithTimeout
+import net.ccbluex.liquidbounce.features.module.modules.exploit.ModulePlugins
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAntiCheatDetect
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
+import net.ccbluex.liquidbounce.utils.text.asPlainText
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking
 import net.minecraft.ChatFormatting
 import net.minecraft.client.gui.screens.ConnectScreen
 import net.minecraft.client.gui.screens.TitleScreen
@@ -37,6 +42,7 @@ import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.client.multiplayer.resolver.ServerAddress
 import net.minecraft.network.chat.Component
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket
 import net.minecraft.network.protocol.common.ClientboundPingPacket
 import net.minecraft.network.protocol.configuration.ClientboundSelectKnownPacks
 import net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket
@@ -44,30 +50,17 @@ import net.minecraft.network.protocol.game.ClientboundLoginPacket
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket
 import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket
 import net.minecraft.network.protocol.login.ClientboundHelloPacket
+import net.minecraft.network.protocol.ping.ClientboundPongResponsePacket
+import net.minecraft.network.protocol.ping.ServerboundPingRequestPacket
 import net.minecraft.resources.Identifier
+import net.minecraft.util.Util
 import java.net.InetAddress
 import java.util.TreeSet
 import kotlin.random.Random
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 object ServerObserver : EventListener {
-
-    @Suppress("SpellCheckingInspection")
-    private val knownAntiCheats = setOf(
-        "nocheatplus",
-        "grimac",
-        "aac",
-        "intave",
-        "horizon",
-        "vulcan",
-        "Vulcan",
-        "spartan",
-        "kauri",
-        "anticheatreloaded",
-        "matrix",
-        "themis",
-        "negativity"
-    )
 
     var serverInfo: ServerData? = null
         private set
@@ -81,6 +74,10 @@ object ServerObserver : EventListener {
 
     val transactions = mutableListOf<Int>()
     var isCapturingTransactions = false
+    private const val TRANSACTIONS = 5
+
+    private val keepAlives = mutableListOf<Long>()
+    private const val KEEP_ALIVES = 5
 
     // defines how many packets are recorded to get the average
     private const val AVERAGE_OF = 15
@@ -92,6 +89,17 @@ object ServerObserver : EventListener {
 
     var tps = Double.NaN
         private set
+
+    /**
+     * How fast the server ticks against the client: [tps] over the tick rate the client runs at. 1 until there is a
+     * measurement.
+     */
+    val tickSpeed: Double
+        get() {
+            val level = mc.level
+            return if (tps.isNaN() || level == null) 1.0 else tps / level.tickRateManager().tickrate()
+        }
+
     var serverVersion: String? = null
         private set
     var hostingInformation: IpInfoApi.IpData? = null
@@ -103,7 +111,7 @@ object ServerObserver : EventListener {
     val formattedPluginList: List<Component>?
         get() = plugins?.map { pluginName ->
             pluginName.asPlainText(
-                if (knownAntiCheats.contains(pluginName)) {
+                if (AntiCheat.ofPlugin(pluginName) != null) {
                     ChatFormatting.GREEN
                 } else {
                     ChatFormatting.RED
@@ -138,39 +146,73 @@ object ServerObserver : EventListener {
     }
 
     /**
-     * Requests completions for all given commands.
-     * This is an exploit for servers that block the `/plugins` command.
+     * Bukkit's `/version <plugin>` suggests the names of all plugins, also those without commands. `bukkit:version`
+     * gets past servers that only block `version`.
+     */
+    private val versionCommands = arrayOf("version", "bukkit:version")
+
+    /**
+     * Paper sends nothing back when there is no suggestion, so the `/version` requests give up early.
+     */
+    private val versionAnswerTimeout = 1.seconds
+
+    /**
+     * Collects the server's plugins for servers that block `/plugins`: the names `/version` suggests, and the
+     * prefixes of the server's commands, like `/pluginname:command`.
      *
-     * Plugins will add themselves to the command suggestions list with a prefix like `/pluginname:command`.
-     * This can be used to get a list of plugins on the server.
-     *
-     * @see [net.minecraft.network.packet.s2c.play.CommandSuggestionsS2CPacket]
-     * @see [net.ccbluex.liquidbounce.features.module.modules.exploit.ModulePlugins]
+     * @see [ServerboundCommandSuggestionPacket]
+     * @see [ModulePlugins]
      */
     suspend fun captureCommandSuggestions(timeout: Duration): Boolean {
         this.plugins = null
-        val completionId = Random.nextInt(0, 32767)
-        network.send(ServerboundCommandSuggestionPacket(completionId, "/"))
-        /**
-         * Server sends a command suggestions packet with a list of commands.
-         * These commands are usually prefixed with the plugin name and a colon.
-         */
-        val packet = waitMatchesWithTimeout<PacketEvent>(timeout, priority = FIRST_PRIORITY) {
-            it.packet is ClientboundCommandSuggestionsPacket && it.packet.id == completionId
-        }?.packet ?: return false
 
-        packet as ClientboundCommandSuggestionsPacket
+        // Plugin names keep their spelling, so they go in before the lowercase command prefixes
+        val plugins = TreeSet(String.CASE_INSENSITIVE_ORDER)
+        versionCommands.firstNotNullOfOrNull { command ->
+            requestSuggestions("/$command ", versionAnswerTimeout)?.list?.takeIf { it.isNotEmpty() }
+        }?.mapTo(plugins) { it.text }
 
-        this.plugins = packet.toSuggestions().list.mapNotNullTo(objectRBTreeSetOf()) { cmd ->
-            val command = cmd.text.split(":")
-
-            if (command.size > 1) {
-                command[0].replace("/", "")
-            } else {
-                null
-            }
+        plugins += commandPrefixes(serverCommands()).ifEmpty {
+            // ViaVersion sends no commands of a pre-1.13 server, it only suggests them on request
+            commandPrefixes(requestSuggestions("/", timeout)?.list?.map { it.text }.orEmpty())
         }
-        return !this.plugins.isNullOrEmpty()
+
+        this.plugins = plugins
+        return plugins.isNotEmpty()
+    }
+
+    /**
+     * The commands the server sent, without the client-side commands Fabric adds to them.
+     */
+    private fun serverCommands(): List<String> {
+        val clientCommands = ClientCommands.getActiveDispatcher()?.root?.children
+            ?.mapTo(HashSet()) { it.name }.orEmpty()
+        return network.commands.root.children.map { it.name }.filter { it !in clientCommands }
+    }
+
+    private fun commandPrefixes(commands: List<String>) =
+        commands.mapNotNull { it.substringBefore(':', "").removePrefix("/").ifEmpty { null } }
+
+    suspend fun measurePing(): Int? {
+        if (isOlderThan1_20_2) return null
+        val startTime = Util.getMillis()
+        network.send(ServerboundPingRequestPacket(startTime))
+        waitMatchesWithTimeout<PacketEvent>(5.seconds, priority = FIRST_PRIORITY) {
+            (it.packet as? ClientboundPongResponsePacket)?.time == startTime
+        } ?: return null
+        return (Util.getMillis() - startTime).toInt()
+    }
+
+    /**
+     * One request at a time, as ViaVersion tags every answer of a pre-1.13 server with the id of the latest request.
+     */
+    private suspend fun requestSuggestions(input: String, timeout: Duration): Suggestions? {
+        val id = Random.nextInt(0, Short.MAX_VALUE.toInt())
+        network.send(ServerboundCommandSuggestionPacket(id, input))
+        val event = waitMatchesWithTimeout<PacketEvent>(timeout, priority = FIRST_PRIORITY) {
+            (it.packet as? ClientboundCommandSuggestionsPacket)?.id == id
+        }
+        return (event?.packet as? ClientboundCommandSuggestionsPacket)?.toSuggestions()
     }
 
     suspend fun requestHostingInformation() {
@@ -215,10 +257,13 @@ object ServerObserver : EventListener {
                 val averageInterval = intervals.average()
                 mc.execute {
                     tps = if (averageInterval > 0 && !averageInterval.isNaN()) {
-                        (20.0 / (averageInterval / 1000.0)).coerceIn(0.0..20.0)
+                        (20.0 / (averageInterval / 1000.0)).coerceIn(0.0, 20.0)
                     } else {
                         Double.NaN
                     }
+
+                    debugParameter("TPS") { tps }
+                    debugParameter("Tick Speed") { tickSpeed }
                 }
             }
 
@@ -263,15 +308,20 @@ object ServerObserver : EventListener {
             }
 
             is ClientboundPingPacket -> if (isCapturingTransactions) {
-                transactions.add(packet.id)
-                if (transactions.size >= 5) {
+                transactions.add(transactionId(packet.id))
+                if (transactions.size >= TRANSACTIONS) {
                     ModuleAntiCheatDetect.completed()
                     isCapturingTransactions = false
                 }
             }
 
+            is ClientboundKeepAlivePacket -> if (keepAlives.size < KEEP_ALIVES) {
+                keepAlives.add(packet.id)
+            }
+
             is ClientboundLoginPacket -> {
                 transactions.clear()
+                keepAlives.clear()
                 isCapturingTransactions = true
             }
 
@@ -294,60 +344,21 @@ object ServerObserver : EventListener {
         this.serverType = null
         this.payloadChannels.clear()
         this.transactions.clear()
+        this.keepAlives.clear()
     }
 
     /**
-     * Reference: https://github.com/CCBlueX/LiquidBounce/blob/legacy/src/main/java/net/ccbluex/liquidbounce/features/module/modules/misc/AnticheatDetector.kt
-     * @author RtxOP
+     * The most certain [AntiCheat] for the current connection.
      */
-    fun guessAntiCheat(address: String?): String? {
-        if (transactions.size < 5) {
-            return null
-        }
+    fun guessAntiCheat(address: String?): AntiCheatGuess? = AntiCheat.guess(
+        address,
+        // Channels the server registered through minecraft:register
+        if (mc.connection == null) emptySet() else ClientPlayNetworking.getSendable(),
+        transactions.takeIf { it.size >= TRANSACTIONS },
+        keepAlives,
+    )
 
-        val diffs = transactions.windowed(2) { it[1] - it[0] }
-        val first = transactions.first()
-
-        return when {
-            address?.endsWith("hypixel.net", true) == true -> "Watchdog"
-
-            diffs.all { it == diffs.first() } -> when (diffs.first()) {
-                1 -> when (first) {
-                    in -23772..-23762 -> "Vulcan"
-                    in 95..105, in -20005..-19995 -> "Matrix"
-                    in -32773..-32762 -> "Grizzly"
-                    else -> "Verus"
-                }
-                -1 -> when {
-                    first in -8287..-8280 -> "Errata"
-                    first < -3000 -> "Intave"
-                    first in -5..0 -> "Grim"
-                    first in -3000..-2995 -> "Karhu"
-                    else -> "Polar"
-                }
-                else -> null
-            }
-
-            transactions.take(2).let { it[0] == it[1] }
-                && transactions.drop(2).windowed(2).all { it[1] - it[0] == 1 }
-                -> "Verus"
-
-            diffs.take(2).let { it[0] >= 100 && it[1] == -1 }
-                && diffs.drop(2).all { it == -1 }
-                -> "Polar"
-
-            transactions.first() < -3000 && transactions.any { it == 0 }
-                -> "Intave"
-
-            transactions.take(3) == listOf(-30767, -30766, -25767)
-                && transactions.drop(3).windowed(2).all { it[1] - it[0] == 1 }
-                -> "Old Vulcan"
-
-            else -> "Unknown"
-        }
-    }
-
-    enum class ServerType(override val choiceName: String) : NamedChoice {
+    enum class ServerType(override val tag: String) : Tagged {
 
         /**
          * Allows only premium players to join.

@@ -18,28 +18,37 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap
 import it.unimi.dsi.fastutil.objects.ObjectArraySet
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.fastutil.enumSetAllOf
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.NotificationEvent
+import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.PlayerMovementTickEvent
+import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
+import net.ccbluex.liquidbounce.utils.block.UnbreakableFirst
 import net.ccbluex.liquidbounce.utils.block.placer.BlockPlacer
+import net.ccbluex.liquidbounce.utils.block.stateOrEmpty
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.collection.Filter
 import net.ccbluex.liquidbounce.utils.collection.blockSortedSetOf
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
-import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.item.getBlock
+import net.ccbluex.liquidbounce.utils.math.BY_Y
+import net.ccbluex.liquidbounce.utils.math.BY_Y_DESC
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.core.Vec3i
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.util.Mth
+import net.minecraft.world.level.block.Block
 import kotlin.random.Random
 
 /**
@@ -50,21 +59,22 @@ import kotlin.random.Random
 object ModuleBlockIn : ClientModule("BlockIn", ModuleCategories.WORLD, disableOnQuit = true) {
 
     private val blockPlacer = tree(BlockPlacer("Placer", this, Priority.NORMAL, ::slotFinder))
-    private val autoDisable by boolean("AutoDisable", true)
-    private val placeOrder = choices("PlaceOrder", 0) {
-        arrayOf(Order.Normal, Order.Random, Order.BottomTop, Order.TopBottom)
-    }
+    private val disableOn by multiEnumChoice("DisableOn", enumSetAllOf<DisableOn>())
+    private val avoidBrokenBlocks by boolean("AvoidBrokenBlocks", true)
+    private val brokenBlockWindow by int("BrokenBlockWindow", 1000, 0..10000, "ms")
+    private val placeOrder by enumChoice("PlaceOrder", Order.NORMAL)
     private val filter by enumChoice("Filter", Filter.BLACKLIST)
     private val blocks by blocks("Blocks", blockSortedSetOf())
 
-    private sealed class Order(name: String) : Choice(name) {
-        override val parent: ChoiceConfigurable<*>
-            get() = placeOrder
+    private enum class DisableOn(override val tag: String) : Tagged {
+        FINISH("Finish"),
+        MOVE("Move"),
+    }
 
-        abstract fun positions(): MutableSet<BlockPos>
+    private enum class Order(override val tag: String) : Tagged {
 
-        object Normal : Order("Normal") {
-            override fun positions(): ObjectArraySet<BlockPos> {
+        NORMAL("Normal") {
+            override fun positions(): Array<BlockPos> {
                 val playerHeight = Mth.ceil(player.bbHeight)
                 val result = ObjectArraySet<BlockPos>(10)
                 result += startPos.below()
@@ -76,43 +86,48 @@ object ModuleBlockIn : ClientModule("BlockIn", ModuleCategories.WORLD, disableOn
                 }
                 result += startPos.above(playerHeight)
 
-                return result
+                return result.toTypedArray()
             }
-        }
+        },
 
-        object Random : Order("Random") {
-            override fun positions(): ObjectArraySet<BlockPos> {
-                val array = Normal.positions().toArray()
+        RANDOM("Random") {
+            override fun positions(): Array<BlockPos> {
+                val array = NORMAL.positions()
                 array.shuffle()
-                return ObjectArraySet(array)
+                return array
             }
-        }
+        },
 
-        object BottomTop : Order("BottomTop") {
-            override fun positions(): MutableSet<BlockPos> {
-                val array = Normal.positions().toArray()
-                array.sortBy { (it as BlockPos).y }
-                return ObjectArraySet(array)
+        BOTTOM_TOP("BottomTop") {
+            override fun positions(): Array<BlockPos> {
+                val array = NORMAL.positions()
+                array.sortWith(Vec3i.BY_Y)
+                return array
             }
-        }
+        },
 
-        object TopBottom : Order("TopBottom") {
-            override fun positions(): MutableSet<BlockPos> {
-                val array = Normal.positions().toArray()
-                array.sortByDescending { (it as BlockPos).y }
-                return ObjectArraySet(array)
+        TOP_BOTTOM("TopBottom") {
+            override fun positions(): Array<BlockPos> {
+                val array = NORMAL.positions()
+                array.sortWith(Vec3i.BY_Y_DESC)
+                return array
             }
-        }
+        };
 
+        abstract fun positions(): Array<BlockPos>
     }
 
     private val startPos = BlockPos.MutableBlockPos()
     private var rotateClockwise = false
-    private var blockList = emptySet<BlockPos>()
+    private var blockList = emptyList<BlockPos>()
+    private var moved = false
+    private val recentlyBrokenBlocks = Long2LongOpenHashMap()
 
     override fun onDisabled() {
         startPos.set(BlockPos.ZERO)
-        blockList = emptySet()
+        blockList = emptyList()
+        moved = false
+        recentlyBrokenBlocks.clear()
         blockPlacer.disable()
     }
 
@@ -136,16 +151,36 @@ object ModuleBlockIn : ClientModule("BlockIn", ModuleCategories.WORLD, disableOn
     }
 
     private fun getPositions() {
-        blockList = placeOrder.activeChoice.positions()
+        val now = System.currentTimeMillis()
+        recentlyBrokenBlocks.long2LongEntrySet().removeIf { it.longValue + brokenBlockWindow <= now }
+        blockList = placeOrder.positions().filter {
+            it.stateOrEmpty.canBeReplaced() &&
+                (!avoidBrokenBlocks || !recentlyBrokenBlocks.containsKey(it.asLong()))
+        }
         debugParameter("Place Count") { blockList.size }
+    }
+
+    @Suppress("unused")
+    private val packetHandler = handler<PacketEvent> {
+        if (!avoidBrokenBlocks || it.origin != TransferOrigin.OUTGOING) {
+            return@handler
+        }
+
+        val packet = it.packet
+        if (packet is ServerboundPlayerActionPacket &&
+            packet.action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK
+        ) {
+            val pos = packet.pos.asLong()
+            mc.execute { recentlyBrokenBlocks.put(pos, System.currentTimeMillis()) }
+        }
     }
 
     @Suppress("unused")
     private val tickHandler = tickHandler {
         blockPlacer.update(blockList)
-        tickUntil { blockPlacer.isDone() }
+        tickUntil { blockPlacer.isDone() || moved }
 
-        if (autoDisable) {
+        if (disableOn.contains(DisableOn.FINISH)) {
             notification(name, message("filled"), NotificationEvent.Severity.SUCCESS)
             enabled = false
         }
@@ -157,21 +192,28 @@ object ModuleBlockIn : ClientModule("BlockIn", ModuleCategories.WORLD, disableOn
         val currentPos = player.blockPosition()
 
         if (currentPos != startPos && currentPos != startPos.above()) {
-            notification(name, message("positionChanged"), NotificationEvent.Severity.ERROR)
-            enabled = false
+            if (disableOn.contains(DisableOn.MOVE)) {
+                notification(name, message("positionChanged"), NotificationEvent.Severity.ERROR)
+                enabled = false
+            } else {
+                moved = true
+            }
         }
     }
 
+    private val COMPARATOR: Comparator<Pair<*, Block>> =
+        Comparator.comparing({ it.second }, UnbreakableFirst)
+
     @JvmStatic
     private fun slotFinder(pos: BlockPos?): HotbarItemSlot? {
-        val blockSlots = Slots.OffhandWithHotbar.mapNotNull {
+        val blockSlots = HotbarItemSlot.entries.mapNotNull {
             it to (it.itemStack.getBlock()?.takeIf { b -> filter(b, blocks) } ?: return@mapNotNull null)
         }
 
         return if (pos in blockList) {
-            blockSlots.maxByOrNull { (_, block) -> block.defaultDestroyTime() }
+            blockSlots.minWithOrNull(COMPARATOR)
         } else {
-            blockSlots.minByOrNull { (_, block) -> block.defaultDestroyTime() }
+            blockSlots.maxWithOrNull(COMPARATOR)
         }?.first
     }
 

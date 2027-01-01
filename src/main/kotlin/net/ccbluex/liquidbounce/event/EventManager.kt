@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.event
 
+import it.unimi.dsi.fastutil.objects.Object2ReferenceRBTreeMap
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,6 +29,7 @@ import net.ccbluex.liquidbounce.event.events.AccountManagerRemovalResultEvent
 import net.ccbluex.liquidbounce.event.events.AllowAutoJumpEvent
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
 import net.ccbluex.liquidbounce.event.events.BedStateChangeEvent
+import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
 import net.ccbluex.liquidbounce.event.events.BlockAttackEvent
 import net.ccbluex.liquidbounce.event.events.BlockBreakingProgressEvent
 import net.ccbluex.liquidbounce.event.events.BlockChangeEvent
@@ -46,22 +48,24 @@ import net.ccbluex.liquidbounce.event.events.ChunkUnloadEvent
 import net.ccbluex.liquidbounce.event.events.ClickGuiScaleChangeEvent
 import net.ccbluex.liquidbounce.event.events.ClickGuiValueChangeEvent
 import net.ccbluex.liquidbounce.event.events.ClientChatErrorEvent
-import net.ccbluex.liquidbounce.event.events.ClientChatJwtTokenEvent
 import net.ccbluex.liquidbounce.event.events.ClientChatMessageEvent
 import net.ccbluex.liquidbounce.event.events.ClientChatStateChange
 import net.ccbluex.liquidbounce.event.events.ClientLanguageChangedEvent
 import net.ccbluex.liquidbounce.event.events.ClientPlayerDataEvent
 import net.ccbluex.liquidbounce.event.events.ClientPlayerEffectEvent
 import net.ccbluex.liquidbounce.event.events.ClientPlayerInventoryEvent
+import net.ccbluex.liquidbounce.event.events.ClientPlayerStatisticsEvent
 import net.ccbluex.liquidbounce.event.events.ClientShutdownEvent
 import net.ccbluex.liquidbounce.event.events.ClientStartEvent
+import net.ccbluex.liquidbounce.event.events.ClosedCaptionsEvent
 import net.ccbluex.liquidbounce.event.events.ComponentsUpdateEvent
+import net.ccbluex.liquidbounce.event.events.ConnectionDetailsEvent
 import net.ccbluex.liquidbounce.event.events.DeathEvent
 import net.ccbluex.liquidbounce.event.events.DisconnectEvent
-import net.ccbluex.liquidbounce.event.events.DrawOutlinesEvent
 import net.ccbluex.liquidbounce.event.events.EntityEquipmentChangeEvent
 import net.ccbluex.liquidbounce.event.events.EntityHealthUpdateEvent
 import net.ccbluex.liquidbounce.event.events.EntityMarginEvent
+import net.ccbluex.liquidbounce.event.events.FileDropEvent
 import net.ccbluex.liquidbounce.event.events.FluidPushEvent
 import net.ccbluex.liquidbounce.event.events.FpsChangeEvent
 import net.ccbluex.liquidbounce.event.events.FpsLimitEvent
@@ -79,6 +83,7 @@ import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
 import net.ccbluex.liquidbounce.event.events.KeyboardCharEvent
 import net.ccbluex.liquidbounce.event.events.KeyboardKeyEvent
 import net.ccbluex.liquidbounce.event.events.ModuleActivationEvent
+import net.ccbluex.liquidbounce.event.events.FriendChangeEvent
 import net.ccbluex.liquidbounce.event.events.ModuleToggleEvent
 import net.ccbluex.liquidbounce.event.events.MouseButtonEvent
 import net.ccbluex.liquidbounce.event.events.MouseCursorEvent
@@ -93,10 +98,13 @@ import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.PerspectiveEvent
 import net.ccbluex.liquidbounce.event.events.PipelineEvent
 import net.ccbluex.liquidbounce.event.events.PlayerAfterJumpEvent
+import net.ccbluex.liquidbounce.event.events.PlayerContainerInputEvent
+import net.ccbluex.liquidbounce.event.events.PlayerDeathEvent
 import net.ccbluex.liquidbounce.event.events.PlayerFluidCollisionCheckEvent
 import net.ccbluex.liquidbounce.event.events.PlayerInteractItemEvent
 import net.ccbluex.liquidbounce.event.events.PlayerInteractedItemEvent
 import net.ccbluex.liquidbounce.event.events.PlayerJumpEvent
+import net.ccbluex.liquidbounce.event.events.PlayerKillEvent
 import net.ccbluex.liquidbounce.event.events.PlayerMoveEvent
 import net.ccbluex.liquidbounce.event.events.PlayerMovementTickEvent
 import net.ccbluex.liquidbounce.event.events.PlayerNetworkMovementTickEvent
@@ -111,12 +119,10 @@ import net.ccbluex.liquidbounce.event.events.PlayerTickEvent
 import net.ccbluex.liquidbounce.event.events.PlayerUseMultiplier
 import net.ccbluex.liquidbounce.event.events.PlayerVelocityStrafe
 import net.ccbluex.liquidbounce.event.events.ProxyCheckResultEvent
-import net.ccbluex.liquidbounce.event.events.QueuePacketEvent
 import net.ccbluex.liquidbounce.event.events.RefreshArrayListEvent
 import net.ccbluex.liquidbounce.event.events.ResourceReloadEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.ScaleFactorChangeEvent
-import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.event.events.ScreenEvent
 import net.ccbluex.liquidbounce.event.events.ScreenRenderEvent
 import net.ccbluex.liquidbounce.event.events.SelectHotbarSlotSilentlyEvent
@@ -127,17 +133,25 @@ import net.ccbluex.liquidbounce.event.events.SpaceSeperatedNamesChangeEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.event.events.TagEntityEvent
 import net.ccbluex.liquidbounce.event.events.TargetChangeEvent
+import net.ccbluex.liquidbounce.event.events.ThemeColorChangeEvent
 import net.ccbluex.liquidbounce.event.events.TickPacketProcessEvent
 import net.ccbluex.liquidbounce.event.events.TitleEvent
 import net.ccbluex.liquidbounce.event.events.UseCooldownEvent
+import net.ccbluex.liquidbounce.event.events.UserLoggedInEvent
+import net.ccbluex.liquidbounce.event.events.UserLoggedOutEvent
 import net.ccbluex.liquidbounce.event.events.ValueChangedEvent
 import net.ccbluex.liquidbounce.event.events.VirtualScreenEvent
 import net.ccbluex.liquidbounce.event.events.WindowResizeEvent
+import net.ccbluex.liquidbounce.event.events.WindowTitleEvent
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.events.WorldEntityRemoveEvent
+import net.ccbluex.liquidbounce.event.events.WorldFeatureSubmitEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
-import net.ccbluex.liquidbounce.features.misc.HideAppearance.isDestructed
+import net.ccbluex.liquidbounce.annotations.Tag
+import net.ccbluex.liquidbounce.features.addon.AddonApi
+import net.ccbluex.liquidbounce.features.misc.SelfDestruct.isDestructed
 import net.ccbluex.liquidbounce.utils.client.error.ErrorHandler
+import net.ccbluex.liquidbounce.utils.client.error.ErrorScreen
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.minecraft.ReportedException
 
@@ -155,13 +169,16 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     ChunkUnloadEvent::class.java,
     DisconnectEvent::class.java,
     GameRenderEvent::class.java,
+    WorldFeatureSubmitEvent::class.java,
     WorldRenderEvent::class.java,
     OverlayRenderEvent::class.java,
     ScreenRenderEvent::class.java,
     WindowResizeEvent::class.java,
     FramebufferResizeEvent::class.java,
+    WindowTitleEvent::class.java,
     MouseButtonEvent::class.java,
     MouseScrollEvent::class.java,
+    FileDropEvent::class.java,
     MouseCursorEvent::class.java,
     KeyboardKeyEvent::class.java,
     KeyboardCharEvent::class.java,
@@ -186,6 +203,8 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     EntityHealthUpdateEvent::class.java,
     HealthUpdateEvent::class.java,
     DeathEvent::class.java,
+    PlayerKillEvent::class.java,
+    PlayerDeathEvent::class.java,
     PlayerTickEvent::class.java,
     PlayerPostTickEvent::class.java,
     PlayerMovementTickEvent::class.java,
@@ -198,6 +217,7 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     PlayerInteractItemEvent::class.java,
     PlayerInteractedItemEvent::class.java,
     ClientPlayerInventoryEvent::class.java,
+    ClientPlayerStatisticsEvent::class.java,
     PlayerVelocityStrafe::class.java,
     PlayerStrideEvent::class.java,
     PlayerSafeWalkEvent::class.java,
@@ -213,11 +233,11 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     ValueChangedEvent::class.java,
     ModuleActivationEvent::class.java,
     ModuleToggleEvent::class.java,
+    FriendChangeEvent::class.java,
     NotificationEvent::class.java,
     ClientChatStateChange::class.java,
     ClientChatMessageEvent::class.java,
     ClientChatErrorEvent::class.java,
-    ClientChatJwtTokenEvent::class.java,
     WorldChangeEvent::class.java,
     AccountManagerMessageEvent::class.java,
     AccountManagerAdditionResultEvent::class.java,
@@ -232,6 +252,7 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     RefreshArrayListEvent::class.java,
     BrowserReadyEvent::class.java,
     ServerConnectEvent::class.java,
+    ConnectionDetailsEvent::class.java,
     ServerPingedEvent::class.java,
     TargetChangeEvent::class.java,
     BlockCountChangeEvent::class.java,
@@ -241,56 +262,121 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     ResourceReloadEvent::class.java,
     ProxyCheckResultEvent::class.java,
     ScaleFactorChangeEvent::class.java,
-    DrawOutlinesEvent::class.java,
     OverlayMessageEvent::class.java,
-    ScheduleInventoryActionEvent::class.java,
     SelectHotbarSlotSilentlyEvent::class.java,
     SpaceSeperatedNamesChangeEvent::class.java,
     ClickGuiScaleChangeEvent::class.java,
+    ThemeColorChangeEvent::class.java,
     BrowserUrlChangeEvent::class.java,
     TagEntityEvent::class.java,
     MouseScrollInHotbarEvent::class.java,
     PlayerFluidCollisionCheckEvent::class.java,
+    PlayerContainerInputEvent::class.java,
     PlayerSneakMultiplier::class.java,
     PerspectiveEvent::class.java,
     ItemLoreQueryEvent::class.java,
     EntityEquipmentChangeEvent::class.java,
     ClickGuiValueChangeEvent::class.java,
     BlockAttackEvent::class.java,
-    QueuePacketEvent::class.java,
+    BlinkPacketEvent::class.java,
     AllowAutoJumpEvent::class.java,
     WorldEntityRemoveEvent::class.java,
     TitleEvent.Title::class.java,
     TitleEvent.Subtitle::class.java,
     TitleEvent.Fade::class.java,
-    TitleEvent.Clear::class.java
+    TitleEvent.Clear::class.java,
+    ClosedCaptionsEvent::class.java,
+    UserLoggedInEvent::class.java,
+    UserLoggedOutEvent::class.java,
 )
+
+inline fun <reified E : Event> eventFlow(): SharedFlow<E> =
+    EventManager.eventFlow(E::class.java)
+
+/**
+ * Swapped as one object, so readers never see the tables disagree.
+ */
+private class EventTables(@JvmField val classes: Set<Class<out Event>>, previous: EventTables?) {
+
+    @JvmField
+    val registry: Map<Class<out Event>, EventHookRegistry<in Event>> = classes.associateWithTo(
+        Reference2ObjectOpenHashMap(classes.size)
+    ) { previous?.registry?.get(it) ?: EventHookRegistry() }
+
+    @JvmField
+    val flows: Map<Class<out Event>, MutableSharedFlow<Event>> = classes.associateWithTo(
+        Reference2ObjectOpenHashMap(classes.size)
+    ) { previous?.flows?.get(it) ?: MutableSharedFlow(replay = 0, extraBufferCapacity = 0) }
+
+    @JvmField
+    val classToName: Map<Class<out Event>, String> =
+        Reference2ObjectOpenHashMap<Class<out Event>, String>(classes.size).apply {
+            classes.forEach { eventClass ->
+                eventClass.getAnnotation(Tag::class.java)?.let { put(eventClass, it.name) }
+            }
+        }
+
+    @JvmField
+    val nameToClass: Map<String, Class<out Event>> =
+        Object2ReferenceRBTreeMap<String, Class<out Event>>(String.CASE_INSENSITIVE_ORDER).apply {
+            classToName.forEach { (eventClass, name) -> put(name, eventClass) }
+        }
+
+}
 
 /**
  * A modern and fast event handler using lambda handlers
  */
+@AddonApi
 object EventManager {
 
-    private val registry: Map<Class<out Event>, EventHookRegistry<in Event>> =
-        ALL_EVENT_CLASSES.associateWithTo(
-            Reference2ObjectOpenHashMap(ALL_EVENT_CLASSES.size)
-        ) { EventHookRegistry() }
+    @Volatile
+    private var tables = EventTables(ALL_EVENT_CLASSES.toCollection(LinkedHashSet()), previous = null)
 
-    private val flows: Map<Class<out Event>, MutableSharedFlow<Event>> =
-        ALL_EVENT_CLASSES.associateWithTo(
-            Reference2ObjectOpenHashMap(ALL_EVENT_CLASSES.size)
-        ) { MutableSharedFlow(replay = 0, extraBufferCapacity = 0) }
+    val knownEventClasses: Set<Class<out Event>>
+        get() = tables.classes
 
-    init {
-        CoroutineTicker
+    /**
+     * Looks up by [Tag] name, ignoring case.
+     */
+    fun eventClassByName(name: String): Class<out Event>? = tables.nameToClass[name]
+
+    internal fun eventNameOrNull(eventClass: Class<out Event>): String? = tables.classToName[eventClass]
+
+    @Synchronized
+    fun registerEventClass(eventClass: Class<out Event>): Boolean {
+        val current = tables
+        if (eventClass in current.classes) {
+            return false
+        }
+
+        eventClass.getAnnotation(Tag::class.java)?.let { tag ->
+            val owner = current.nameToClass[tag.name]
+            require(owner == null) {
+                "Event name '${tag.name}' is already taken by ${owner!!.name}, " +
+                    "cannot register ${eventClass.name}"
+            }
+        }
+
+        tables = EventTables(LinkedHashSet(current.classes).apply { add(eventClass) }, current)
+        return true
+    }
+
+    private fun tablesContaining(eventClass: Class<out Event>): EventTables {
+        val current = tables
+        if (eventClass in current.classes) {
+            return current
+        }
+
+        registerEventClass(eventClass)
+        return tables
     }
 
     /**
      * Used by handler methods
      */
     fun <T : Event> registerEventHook(eventClass: Class<out Event>, eventHook: EventHook<T>): EventHook<T> {
-        val handlers = registry[eventClass]
-            ?: error("The event '${eventClass.name}' is not registered in Events.kt::ALL_EVENT_CLASSES.")
+        val handlers = tablesContaining(eventClass).registry.getValue(eventClass)
 
         @Suppress("UNCHECKED_CAST")
         val hook = eventHook as EventHook<in Event>
@@ -305,17 +391,17 @@ object EventManager {
      */
     fun <T : Event> unregisterEventHook(eventClass: Class<out Event>, eventHook: EventHook<T>) {
         @Suppress("UNCHECKED_CAST")
-        registry[eventClass]?.remove(eventHook as EventHook<in Event>)
+        tables.registry[eventClass]?.remove(eventHook as EventHook<in Event>)
     }
 
     fun unregisterEventHandler(eventListener: EventListener) {
-        registry.values.forEach {
+        tables.registry.values.forEach {
             it.remove(eventListener)
         }
     }
 
     fun unregisterAll() {
-        registry.values.forEach {
+        tables.registry.values.forEach {
             it.clear()
         }
     }
@@ -326,15 +412,18 @@ object EventManager {
      * @param event to call
      */
     fun <T : Event> callEvent(event: T): T {
-        if (isDestructed) {
+        if (isDestructed || ErrorScreen.isShown) {
             return event
         }
 
         val eventType = event.javaClass
-        val target = registry[eventType] ?: return event
+        val snapshot = tables
+        val target = snapshot.registry[eventType] ?: return event
 
         event.isCompleted = false
-        for (eventHook in target) {
+        for (eventHook in target.snapshot) {
+            @Suppress("UNCHECKED_CAST")
+            eventHook as EventHook<T>
             if (!eventHook.handlerClass.running) {
                 continue
             }
@@ -348,13 +437,22 @@ object EventManager {
                     additionalMessage = "Event (${eventType.simpleName}) handler of ${eventHook.handlerClass}"
                 )
             } catch (e: Throwable) {
-                logger.error("Exception while executing event handler", e)
+                // A handler that ran into a fatal error has left for the error screen
+                if (ErrorScreen.isShown) {
+                    throw e
+                }
+                logger.error(
+                    "Exception while executing event handler of {}, event={}",
+                    eventHook.handlerClass.javaClass.simpleName,
+                    event,
+                    e,
+                )
             }
         }
         event.isCompleted = true
 
         @Suppress("UNCHECKED_CAST")
-        (flows[event.javaClass] as MutableSharedFlow<T>).tryEmit(event)
+        (snapshot.flows.getValue(eventType) as MutableSharedFlow<T>).tryEmit(event)
 
         return event
     }
@@ -364,8 +462,8 @@ object EventManager {
      * The flow receives the event instances after all [EventHook]s are executed.
      * So the [Event.isCompleted] will be true when the event is emitted.
      */
-    fun <T : Event> flowOf(eventClass: Class<T>): SharedFlow<T> {
+    fun <T : Event> eventFlow(eventClass: Class<T>): SharedFlow<T> {
         @Suppress("UNCHECKED_CAST")
-        return flows[eventClass] as SharedFlow<T>
+        return tablesContaining(eventClass).flows.getValue(eventClass) as SharedFlow<T>
     }
 }

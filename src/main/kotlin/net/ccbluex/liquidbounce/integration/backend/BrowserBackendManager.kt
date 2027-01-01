@@ -18,31 +18,80 @@
  */
 package net.ccbluex.liquidbounce.integration.backend
 
+import com.mojang.blaze3d.platform.InputConstants
 import com.mojang.blaze3d.systems.RenderSystem
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.future.await
+import net.ccbluex.liquidbounce.config.ConfigSystem
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.BrowserReadyEvent
+import net.ccbluex.liquidbounce.event.events.FileDropEvent
 import net.ccbluex.liquidbounce.event.events.GameRenderEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.integration.backend.backends.minecraftgui.MinecraftGuiBrowserBackend
+import net.ccbluex.liquidbounce.features.addon.AddonApi
+import net.ccbluex.liquidbounce.features.global.GlobalManager
+import net.ccbluex.liquidbounce.integration.backend.backends.external.ExternalSystemBrowserBackend
 import net.ccbluex.liquidbounce.integration.backend.browser.GlobalBrowserSettings
 import net.ccbluex.liquidbounce.integration.interop.persistant.PersistentLocalStorage
 import net.ccbluex.liquidbounce.integration.task.TaskManager
-import net.ccbluex.liquidbounce.utils.client.logger
+import net.ccbluex.liquidbounce.utils.client.clientLogger
+import net.ccbluex.liquidbounce.utils.client.env
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
 
+/**
+ * Overrides the player's choice.
+ */
+val browserBackend = env("LB_BROWSER_BACKEND", "net.ccbluex.liquidbounce.browser.backend")
+var isBrowserDisabled = env("LB_BROWSER_SKIP", "net.ccbluex.liquidbounce.browser.skip")?.toBoolean()
+    ?: (browserBackend == null || browserBackend == "minecraftgui")
+@AddonApi
+val isBrowserSkipped get() = isBrowserDisabled || browserBackend == "none"
+
 object BrowserBackendManager : EventListener {
 
-    // Use MinecraftGuiBrowserBackend instead of CEF for PojavBounce (no JCEF dependencies)
-    val browserBackend: BrowserBackend = MinecraftGuiBrowserBackend()
+    private val logger = clientLogger("BrowserBackendManager")
 
-    // Allow browser backend to work (MinecraftGuiBrowserBackend provides lightweight alternative to CEF)
-    val isSkippingBrowser = System.getenv("LB_SKIP_BROWSER") == "true"
-        || System.getProperty("net.ccbluex.liquidbounce.skip.browser") == "true"
+    val isInitialized: Boolean
+        get() = backend?.isInitialized ?: false
+    var backend: BrowserBackend? = null
+
+    private val providers = linkedMapOf<String, BrowserBackendProvider>()
+
+    val selectableBackends: List<BrowserBackendProvider>
+        get() = providers.values.filter(BrowserBackendProvider::selectable)
+
+    /**
+     * Set while the player is asked.
+     */
+    var pendingSelection: CompletableDeferred<BrowserBackendProvider>? = null
+        private set
+
+    // Chromium comes from the bundled CEF add-on
+    init {
+        registerBackend(BrowserBackendProvider(
+            "external",
+            "System browser",
+            "Opens pages in the browser of the system.",
+            selectable = false
+        ) { ExternalSystemBrowserBackend() })
+    }
+
+    @AddonApi
+    fun registerBackend(provider: BrowserBackendProvider) {
+        check(providers.putIfAbsent(provider.id, provider) == null) {
+            "Browser backend '${provider.id}' is already registered"
+        }
+    }
+
+    internal fun unregisterBackend(provider: BrowserBackendProvider) {
+        providers.remove(provider.id, provider)
+    }
 
     fun init() {
         PersistentLocalStorage
+        GlobalBrowserSettings.createBackendChoice(selectableBackends)
     }
 
     /**
@@ -50,10 +99,72 @@ object BrowserBackendManager : EventListener {
      * when the dependencies are available.
      */
     fun makeDependenciesAvailable(taskManager: TaskManager) {
-        if (isSkippingBrowser) {
-            logger.warn("Environment variable 'LB_SKIP_BROWSER' is set to 'true'.")
+        if (isBrowserDisabled) {
+            logger.warn("Environment variable 'LB_BROWSER_SKIP' is set to 'true'.")
             return
         }
+
+        if (browserBackend == "none") {
+            logger.warn("Environment variable 'LB_BROWSER_BACKEND' is set to 'none'.")
+            isBrowserDisabled = true
+            return
+        }
+
+        if (browserBackend == null && selectableBackends.isEmpty()) {
+            logger.warn("No browser backend is available.")
+            isBrowserDisabled = true
+            return
+        }
+
+        val provider = chosenBackend()
+        if (provider != null) {
+            use(provider, taskManager)
+            return
+        }
+
+        // No backend is loaded until the player picks one
+        val selection = CompletableDeferred<BrowserBackendProvider>()
+        pendingSelection = selection
+        logger.info("Asking which browser backend to use.")
+        mc.execute { mc.gui.setScreen(BrowserSelectionScreen(selectableBackends, selection)) }
+        taskManager.launch("Browser") {
+            val picked = selection.await()
+            pendingSelection = null
+
+            GlobalBrowserSettings.backendChoice.set(picked)
+            ConfigSystem.store(GlobalManager)
+            // Within the task, so the loading screen stays until the backend's tasks exist
+            mc.submit { use(picked, taskManager) }.await()
+        }
+    }
+
+    /**
+     * Returns null when the player has to be asked.
+     */
+    private fun chosenBackend(): BrowserBackendProvider? {
+        browserBackend?.let { id ->
+            return providers[id] ?: error("Unknown browser backend: $id")
+        }
+
+        val selectable = selectableBackends
+        if (selectable.size == 1) {
+            return selectable.single()
+        }
+
+        val shiftHeld = InputConstants.isKeyDown(InputConstants.KEY_LSHIFT) ||
+            InputConstants.isKeyDown(InputConstants.KEY_RSHIFT)
+        if (shiftHeld) {
+            logger.info("Shift is held, asking for the browser backend.")
+            return null
+        }
+
+        return GlobalBrowserSettings.backendChoice.get() as? BrowserBackendProvider
+    }
+
+    private fun use(provider: BrowserBackendProvider, taskManager: TaskManager) {
+        logger.info("Using the '${provider.id}' browser backend.")
+        val browserBackend = provider.create()
+        this.backend = browserBackend
         browserBackend.makeDependenciesAvailable(taskManager, ::start)
     }
 
@@ -67,9 +178,9 @@ object BrowserBackendManager : EventListener {
         // Ensure that the browser is started on the render thread
         RenderSystem.assertOnRenderThread()
 
+        val browserBackend = backend ?: return
         browserBackend.start()
 
-        GlobalBrowserSettings
         EventManager.callEvent(BrowserReadyEvent)
         logger.info("Successfully initialized browser.")
     }
@@ -78,7 +189,12 @@ object BrowserBackendManager : EventListener {
      * Shuts down the browser.
      */
     fun stop() = runCatching {
-        browserBackend.stop()
+        val backend = backend ?: return@runCatching
+        if (mc.isRunning && RenderSystem.isOnRenderThread()) {
+            backend.release()
+        } else {
+            backend.stop()
+        }
     }.onFailure {
         logger.error("Failed to shutdown browser.", it)
     }.onSuccess {
@@ -89,6 +205,8 @@ object BrowserBackendManager : EventListener {
      * Causes an update of every browser by re-setting their viewport.
      */
     fun forceUpdate() = mc.execute {
+        val browserBackend = backend ?: return@execute
+
         for (browser in browserBackend.browsers) {
             try {
                 browser.viewport = browser.viewport
@@ -99,7 +217,18 @@ object BrowserBackendManager : EventListener {
     }
 
     @Suppress("unused")
+    private val fileDropHandler = handler<FileDropEvent> { event ->
+        val browsers = backend?.browsers ?: return@handler
+        val window = mc.window
+        val x = event.x * window.width / window.screenWidth
+        val y = event.y * window.height / window.screenHeight
+        val target = browsers.firstOrNull { it.inputListener?.acceptsInputAt(x, y) == true }
+        target?.inputListener?.dropFiles(event.paths, x, y)
+    }
+
+    @Suppress("unused")
     private val gameRenderHandler = handler<GameRenderEvent>(priority = FIRST_PRIORITY) {
+        val browserBackend = backend ?: return@handler
         if (!browserBackend.isInitialized) {
             return@handler
         }

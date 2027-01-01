@@ -19,25 +19,71 @@
 package net.ccbluex.liquidbounce.features.marketplace
 
 import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItem
+import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemRevision
 import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemType
+import net.ccbluex.liquidbounce.api.services.marketplace.MarketplaceApi
 import net.ccbluex.liquidbounce.config.ConfigSystem
+import net.ccbluex.liquidbounce.config.types.Config
 import net.ccbluex.liquidbounce.config.types.ValueType
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
 import net.ccbluex.liquidbounce.event.EventListener
-import net.ccbluex.liquidbounce.features.command.Command
+import net.ccbluex.liquidbounce.features.addon.AddonApi
 import net.ccbluex.liquidbounce.integration.task.type.Task
-import net.ccbluex.liquidbounce.lang.translation
-import net.ccbluex.liquidbounce.utils.client.chat
-import net.ccbluex.liquidbounce.utils.client.logger
-import net.ccbluex.liquidbounce.utils.client.markAsError
-import net.ccbluex.liquidbounce.utils.client.regular
-import net.ccbluex.liquidbounce.utils.client.variable
+import net.ccbluex.liquidbounce.utils.client.clientLogger
+import kotlinx.coroutines.CancellationException
 import java.io.File
+import java.util.EnumMap
+
+sealed interface UpdateResult {
+    data class Updated(val item: SubscribedItem, val revision: MarketplaceItemRevision) : UpdateResult
+
+    data class NoUpdate(val item: SubscribedItem) : UpdateResult
+
+    data class Incompatible(val item: SubscribedItem, val unavailable: UnavailableItem) : UpdateResult
+
+    /** The item stays on its old revision. */
+    data class Failed(val item: SubscribedItem, val error: Throwable) : UpdateResult
+}
 
 /**
- * Marketplace manager for subscribing and updating items.
+ * Runs subscribed items of a type the client does not handle itself. Called on the render thread
+ * with every subscribed item of that type once at startup and whenever one is installed, updated
+ * or removed.
  */
-object MarketplaceManager : Configurable("marketplace"), EventListener {
+@AddonApi
+fun interface MarketplaceItemHandler {
+    fun reload(items: List<SubscribedItem>)
+}
+
+@Suppress("TooManyFunctions")
+object MarketplaceManager : Config("marketplace"), EventListener {
+
+    private val logger = clientLogger("MarketplaceManager")
+
+    private val handlers = EnumMap<MarketplaceItemType, MarketplaceItemHandler>(MarketplaceItemType::class.java)
+
+    @AddonApi
+    fun registerHandler(type: MarketplaceItemType, handler: MarketplaceItemHandler) {
+        check(handlers.putIfAbsent(type, handler) == null) { "Items of type $type are handled already" }
+    }
+
+    @AddonApi
+    fun unregisterHandler(type: MarketplaceItemType, handler: MarketplaceItemHandler) {
+        handlers.remove(type, handler)
+    }
+
+    @AddonApi
+    fun hasHandler(type: MarketplaceItemType) = type in handlers
+
+    internal fun reloadHandler(type: MarketplaceItemType) {
+        val handler = handlers[type] ?: return
+        runCatching { handler.reload(getSubscribedItemsOfType(type)) }
+            .onFailure { logger.error("Failed to reload $type items", it) }
+    }
+
+    /**
+     * Runs before module settings load, so what the items register gets its settings back.
+     */
+    internal fun reloadHandlers() = handlers.keys.forEach(::reloadHandler)
 
     val subscribedItems by list("subscribed", mutableListOf<SubscribedItem>(), ValueType.SUBSCRIBED_ITEM)
 
@@ -51,71 +97,104 @@ object MarketplaceManager : Configurable("marketplace"), EventListener {
 
     fun isSubscribed(itemId: Int) = subscribedItems.any { it.id == itemId }
 
-    suspend fun updateAll(task: Task? = null, command: Command? = null) {
-         subscribedItems.toList().forEach { item ->
-             update(item, task, command)
-         }
-    }
+    /**
+     * A failing item does not abort the batch; it yields [UpdateResult.Failed].
+     */
+    suspend fun updateAll(task: Task? = null): List<UpdateResult> =
+        subscribedItems.toTypedArray().map { item ->
+            try {
+                update(item, task)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Failed to update item ${item.id}", e)
+                UpdateResult.Failed(item, e)
+            }
+        }
 
-    suspend fun update(item: SubscribedItem, task: Task? = null, command: Command? = null) = runCatching {
+    suspend fun update(item: SubscribedItem, task: Task? = null): UpdateResult = item.locked {
+        fun fileTask() = task?.getOrCreateFileTask(item.id.toString())
+
         logger.info("Checking for updates for item ${item.id} (${item.type})")
-        val updateRevisionId = item.checkUpdate() ?: run {
-            command?.run { chat(regular(command.result("noUpdate", variable(item.id.toString())))) }
-            return@runCatching
+        val installed = item.installedRevisionId
+        val result = item.unpackCompatibleRevision(::fileTask)
+        val compatible = when (result) {
+            is RevisionResult.Compatible -> result
+            is RevisionResult.NoneCompatible -> return@locked handleIncompatible(item, result.unavailable)
         }
-        logger.info("Updating item ${item.id} (${item.type})...")
-        command?.run { chat(regular(command.result("updating", variable(item.id.toString())))) }
-        val subTask = task?.getOrCreateFileTask(item.id.toString())
-        item.install(updateRevisionId, subTask)
-        subTask?.isCompleted = true
-        logger.info("Successfully updated item ${item.id} (${item.type})")
-        command?.run {
-            chat(
-                regular(
-                    command.result(
-                        "success",
-                        variable(item.id.toString()),
-                        variable(updateRevisionId.toString())
-                    )
-                )
-            )
+
+        val revisionId = compatible.revision.id
+        if (revisionId == installed) {
+            return@locked UpdateResult.NoUpdate(item)
         }
-    }.onFailure { e ->
-        logger.error("Failed to update item ${item.id}", e)
-        if (command != null) {
-            chat(
-                markAsError(
-                    (translation(
-                        "liquidbounce.command.marketplace.error.updateFailed",
-                        item.id,
-                        e.message ?: "Unknown error"
-                    ))
-                )
-            )
-        }
+
+        item.reload()
+        fileTask()?.isCompleted = true
+        logger.info("Updated item ${item.id} (${item.type}) to revision $revisionId")
+
+        UpdateResult.Updated(item, compatible.revision)
     }
 
+    private fun handleIncompatible(item: SubscribedItem, unavailable: UnavailableItem): UpdateResult {
+        if (!unavailable.hasOtherVersions) {
+            return UpdateResult.NoUpdate(item)
+        }
+
+        logger.warn("Not installing item ${item.id}: ${unavailable.describe()}")
+        return UpdateResult.Incompatible(item, unavailable)
+    }
+
+    /**
+     * @throws NoCompatibleRevisionException when [item] has no revision that fits this game.
+     */
     suspend fun subscribe(item: MarketplaceItem) {
-        if (isSubscribed(item.id)) {
+        val subscribed = SubscribedItem(item)
+        val added = subscribed.locked {
+            if (isSubscribed(item.id)) {
+                return@locked false
+            }
+
+            val result = subscribed.unpackCompatibleRevision()
+            if (result is RevisionResult.NoneCompatible) {
+                throw NoCompatibleRevisionException(result.unavailable)
+            }
+            subscribedItems.add(subscribed)
+        }
+        if (!added) {
             return
         }
 
-        val item = SubscribedItem(item)
-        subscribedItems.add(item)
-        item.install(item.getNewestRevisionId() ?: return)
+        ConfigSystem.store(this)
+        subscribed.reload()
+    }
+
+    /**
+     * Subscriptions saved before the author was kept lack it.
+     */
+    internal suspend fun updateMissingAuthors() {
+        val unknown = subscribedItems.filter { it.author == null }
+        if (unknown.isEmpty()) {
+            return
+        }
+
+        for (item in unknown) {
+            runCatching { MarketplaceApi.getMarketplaceItem(item.id) }
+                .onSuccess { item.author = it.owner.nickname }
+                .onFailure { logger.warn("Failed to look up the author of item ${item.id}", it) }
+        }
         ConfigSystem.store(this)
     }
 
     suspend fun unsubscribe(itemId: Int) {
-        val item = subscribedItems.find { item -> item.id == itemId } ?: error("Item $itemId not found")
+        val item = getItem(itemId) ?: error("Item $itemId not found")
 
-        check(!item.itemDir.exists() || item.itemDir.deleteRecursively()) { "Failed to delete item directory" }
+        item.locked {
+            check(!item.itemDir.exists() || item.itemDir.deleteRecursively()) { "Failed to delete item directory" }
+        }
 
         subscribedItems.remove(item)
         ConfigSystem.store(this)
-
-        // Reload the item type's manager.
-        item.type.reload()
+        item.reload()
     }
 
 }

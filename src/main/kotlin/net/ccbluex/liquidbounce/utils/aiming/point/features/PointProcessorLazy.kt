@@ -20,7 +20,7 @@
 package net.ccbluex.liquidbounce.utils.aiming.point.features
 
 import net.ccbluex.liquidbounce.event.EventListener
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
 import net.ccbluex.liquidbounce.utils.aiming.point.PointInsideBox
 import net.ccbluex.liquidbounce.utils.kotlin.random
 import net.ccbluex.liquidbounce.utils.math.sq
@@ -49,20 +49,20 @@ internal class PointProcessorLazy(parent: EventListener) : PointProcessor(parent
             return point
         }
 
-        val distance = point.squaredDistanceTo(currentPoint)
-        val currentThreshold = currentThreshold.sq()
-        debugParameter("Threshold") { currentThreshold }
-        debugParameter("Distance") { distance }
+        val distSqr = point.distanceToSqr(currentPoint)
+        val currentThresholdSqr = currentThreshold.sq()
+        debugParameter("Threshold^2") { currentThresholdSqr }
+        debugParameter("Distance^2") { distSqr }
 
         // Check if the current point has not reached the minimum threshold to move
-        if (distance < currentThreshold) {
+        if (distSqr < currentThresholdSqr) {
             return currentPoint
         }
 
         this.currentPoint = point
         this.currentThreshold = threshold.random()
 
-        return currentPoint
+        return point
     }
 
 

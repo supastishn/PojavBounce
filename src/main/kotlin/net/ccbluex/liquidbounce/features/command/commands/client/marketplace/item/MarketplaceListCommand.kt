@@ -18,84 +18,124 @@
  */
 package net.ccbluex.liquidbounce.features.command.commands.client.marketplace.item
 
+import com.mojang.brigadier.arguments.IntegerArgumentType
+import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItem
 import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemType
+import net.ccbluex.liquidbounce.api.models.pagination.Pagination
 import net.ccbluex.liquidbounce.api.services.marketplace.MarketplaceApi
-import net.ccbluex.liquidbounce.features.command.CommandExecutor.suspendHandler
-import net.ccbluex.liquidbounce.features.command.builder.ParameterBuilder
-import net.ccbluex.liquidbounce.features.command.builder.enumChoice
-import net.ccbluex.liquidbounce.features.command.dsl.addParam
-import net.ccbluex.liquidbounce.features.command.dsl.buildCommand
-import net.ccbluex.liquidbounce.features.command.dsl.cast
+import net.ccbluex.liquidbounce.features.command.CommandManager
+import net.ccbluex.liquidbounce.features.command.arguments.ClientStringArgumentType
+import net.ccbluex.liquidbounce.features.command.arguments.TaggedArgumentType
+import net.ccbluex.liquidbounce.features.command.brigadier.CmdI18n
+import net.ccbluex.liquidbounce.features.command.brigadier.CmdLiteralScope
+import net.ccbluex.liquidbounce.features.command.brigadier.get
+import net.ccbluex.liquidbounce.features.command.commands.client.config.details
+import net.ccbluex.liquidbounce.features.command.commands.client.config.header
+import net.ccbluex.liquidbounce.features.command.commands.client.config.plain
+import net.ccbluex.liquidbounce.features.command.commands.client.config.quoted
+import net.ccbluex.liquidbounce.features.command.commands.client.config.request
+import net.ccbluex.liquidbounce.features.command.preset.pageNavigation
 import net.ccbluex.liquidbounce.features.marketplace.MarketplaceManager
+import net.ccbluex.liquidbounce.features.marketplace.autoconfig.MarketplaceConfigs.address
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.onClick
 import net.ccbluex.liquidbounce.utils.client.onHover
 import net.ccbluex.liquidbounce.utils.client.regular
 import net.ccbluex.liquidbounce.utils.client.variable
+import net.ccbluex.liquidbounce.utils.client.withColor
+import net.ccbluex.liquidbounce.utils.text.asText
+import net.minecraft.ChatFormatting
 import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.MutableComponent
 
-/**
- * List marketplace items
- */
-@Suppress("CognitiveComplexMethod")
-fun marketplaceListCommand() = buildCommand("list") {
+object MarketplaceListCommand {
 
-    val type = addParam {
-        enumChoice<MarketplaceItemType>("type") { it.isListable }
-            .required()
+    fun CmdLiteralScope.list() {
+        literal("list") {
+            argument(
+                "type",
+                TaggedArgumentType<MarketplaceItemType>("type") { it.isListable },
+            ) { type ->
+                optional("page", IntegerArgumentType.integer(1), default = 1) { page ->
+                    execSuspend { ctx ->
+                        val itemType = ctx.get(type)
+                        val response = request { MarketplaceApi.getMarketplaceItems(ctx.get(page), type = itemType) }
+                        val pagination = response.pagination
+                        header(
+                            t("list.header.${itemType.tag.lowercase()}"),
+                            t("list.page", pagination.current, pagination.pages)
+                        )
+                        printItems(response.items, withType = false)
+                        printNavigation(pagination) { "marketplace list ${itemType.tag} $it" }
+                    }
+                }
+            }
+        }
     }
 
-    val page = addParam("page") {
-        verifiedBy(ParameterBuilder.INTEGER_VALIDATOR)
-            .optional(1)
+    fun CmdLiteralScope.search() {
+        literal("search") {
+            argument("query", ClientStringArgumentType.string()) { query ->
+                optional("page", IntegerArgumentType.integer(1), default = 1) { page ->
+                    execSuspend { ctx ->
+                        val text = ctx.get(query)
+                        val response = request { MarketplaceApi.getMarketplaceItems(ctx.get(page), query = text) }
+                        header(t("search.header", text), t("search.count", response.pagination.items))
+                        printItems(response.items, withType = true)
+                        printNavigation(response.pagination) { "marketplace search ${quoted(text)} $it" }
+                    }
+                }
+            }
+        }
     }
 
-    val featured = addParam("featured") {
-        verifiedBy(ParameterBuilder.BOOLEAN_VALIDATOR)
-            .optional(false)
-    }
-
-    suspendHandler {
-        val type = type.cast()
-        val page = page.cast()
-        val featured = featured.cast()
-
-        val response = MarketplaceApi.getMarketplaceItems(page, 10, type = type, featured = featured)
-
-        if (response.items.isEmpty()) {
-            chat(regular(command.result("noItems")))
-            return@suspendHandler
+    private fun CmdI18n.printItems(items: List<MarketplaceItem>, withType: Boolean) {
+        if (items.isEmpty()) {
+            chat(regular(t("list.noItems")), metadata = plain)
+            return
         }
 
-        chat(regular(command.result("header",
-            variable(page.toString()),
-            variable(response.pagination.pages.toString())
-        )))
-
-        for (item in response.items) {
-            val isSubscribed = MarketplaceManager.isSubscribed(item.id)
-            val action = if (isSubscribed) "unsubscribe" else "subscribe"
+        for (item in items) {
+            val subscribed = MarketplaceManager.isSubscribed(item.id)
             chat(
-                regular(
-                    command.result(
-                        "item",
-                        variable(item.id.toString()),
-                        variable("${item.name}${if (isSubscribed) "*" else ""}"),
-                        variable(item.type.toString().lowercase()),
-                        variable(if (item.featured) "★" else "")
-                    ).onClick(
-                        ClickEvent.SuggestCommand(
-                            ".marketplace $action ${item.id}"
-                        )
-                    ).onHover(
-                        HoverEvent.ShowText(
-                            variable(command.result("hover", variable(action), item.id))
-                        )
-                    )
+                regular("⬥ ").withColor(ChatFormatting.BLUE)
+                    .append(addressText(item, subscribed))
+                    .apply {
+                        if (subscribed) {
+                            append(
+                                " ●".asText().withStyle(ChatFormatting.GREEN)
+                                    .onHover(HoverEvent.ShowText(regular(t("list.subscribed"))))
+                            )
+                        }
+                        if (item.featured) {
+                            append(" ★".asText().withStyle(ChatFormatting.GOLD))
+                        }
+                        if (withType) {
+                            append(regular("  ${item.type.tag}"))
+                        }
+                    },
+                metadata = plain
+            )
+            details(item)?.let { chat(it, metadata = plain) }
+        }
+    }
+
+    private fun CmdI18n.addressText(item: MarketplaceItem, subscribed: Boolean): MutableComponent {
+        val action = if (subscribed) "unsubscribe" else "subscribe"
+        return regular("")
+            .apply { item.owner.nickname?.let { append(regular("$it/")) } }
+            .append(variable(item.name))
+            .onClick(
+                ClickEvent.SuggestCommand(
+                    "${CommandManager.GlobalSettings.prefix}marketplace $action ${quoted(item.address)}"
                 )
             )
-        }
+            .onHover(HoverEvent.ShowText(regular(t("list.$action", variable(item.address)))))
+    }
+
+    private fun printNavigation(pagination: Pagination, command: (page: Int) -> String) {
+        pageNavigation(pagination.current, pagination.pages, command)?.let { chat(it, metadata = plain) }
     }
 
 }

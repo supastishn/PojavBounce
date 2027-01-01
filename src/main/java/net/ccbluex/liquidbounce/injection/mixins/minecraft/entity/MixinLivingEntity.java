@@ -25,21 +25,28 @@ import net.ccbluex.liquidbounce.event.events.EntityEquipmentChangeEvent;
 import net.ccbluex.liquidbounce.event.events.EntityHealthUpdateEvent;
 import net.ccbluex.liquidbounce.event.events.PlayerAfterJumpEvent;
 import net.ccbluex.liquidbounce.event.events.PlayerJumpEvent;
+import net.ccbluex.liquidbounce.features.global.viewmodel.GlobalSettingsViewModel;
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget;
-import net.ccbluex.liquidbounce.features.module.modules.movement.*;
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirJump;
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAntiLevitation;
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleElytraRecast;
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDelay;
 import net.ccbluex.liquidbounce.features.module.modules.render.DoRender;
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleAnimations;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleAntiBlind;
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleNoSwing;
+import net.ccbluex.liquidbounce.features.module.modules.render.hitfx.ModuleHitFX;
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold;
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.tower.ScaffoldTowerNone;
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager;
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection;
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar;
+import net.ccbluex.agent.simulation.SimulatedPlayer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
@@ -50,7 +57,10 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.phys.Vec3;
+import org.jspecify.annotations.Nullable;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -81,7 +91,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
     public abstract void tick();
 
     @Shadow
-    public abstract void swing(InteractionHand hand, boolean fromServerPlayer);
+    public abstract boolean swing(final InteractionHand hand, final SwingAnimation animation, final boolean sendToSwingingEntity);
 
     @Shadow
     public abstract void setHealth(float health);
@@ -121,9 +131,13 @@ public abstract class MixinLivingEntity extends MixinEntity {
             require = 1,
             allow = 1
     )
-    public MobEffectInstance hookTravelStatusEffect(MobEffectInstance original) {
-        // If we get anyting other than levitation, the injection went wrong
-        assert original != MobEffects.LEVITATION;
+    public @Nullable MobEffectInstance hookTravelStatusEffect(@Nullable MobEffectInstance original) {
+        if (original == null) {
+            return null;
+        }
+
+        // If we get anything other than levitation, the injection went wrong
+        assert original.getEffect() == MobEffects.LEVITATION;
 
         if (ModuleAntiLevitation.INSTANCE.getRunning()) {
             return null;
@@ -158,7 +172,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
 
     @Inject(method = "jumpFromGround", at = @At("HEAD"), cancellable = true)
     private void hookJumpEvent(CallbackInfo ci) {
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return;
         }
 
@@ -192,7 +206,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
     private void hookAfterJumpEvent(CallbackInfo ci) {
         jumpEvent = null;
 
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return;
         }
 
@@ -209,7 +223,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
         var rotation = RotationManager.INSTANCE.getCurrentRotation();
         var rotationTarget = RotationManager.INSTANCE.getActiveRotationTarget();
 
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return original;
         }
 
@@ -222,13 +236,6 @@ public abstract class MixinLivingEntity extends MixinEntity {
         return new Vec3(-Mth.sin(yaw) * 0.2F, 0.0, Mth.cos(yaw) * 0.2F);
     }
 
-    @Inject(method = "push", at = @At("HEAD"), cancellable = true)
-    private void hookNoPush(CallbackInfo callbackInfo) {
-        if (!ModuleNoPush.canPush(NoPushBy.ENTITIES)) {
-            callbackInfo.cancel();
-        }
-    }
-
     @Inject(method = "aiStep", at = @At("HEAD"))
     private void hookTickMovement(CallbackInfo callbackInfo) {
         // We don't want NoJumpDelay to interfere with AirJump which would lead to a Jetpack-like behavior
@@ -236,15 +243,15 @@ public abstract class MixinLivingEntity extends MixinEntity {
 
         // The jumping cooldown would lead to very slow tower building
         var towerActive = ModuleScaffold.INSTANCE.getRunning() &&
-                ModuleScaffold.INSTANCE.getTowerMode().getActiveChoice() != ScaffoldTowerNone.INSTANCE &&
-                ModuleScaffold.INSTANCE.getTowerMode().getActiveChoice().getRunning();
+                ModuleScaffold.INSTANCE.getTowerMode().getActiveMode() != ScaffoldTowerNone.INSTANCE &&
+                ModuleScaffold.INSTANCE.getTowerMode().getActiveMode().getRunning();
 
         if (noJumpDelay || towerActive) {
             this.noJumpDelay = 0;
         }
     }
 
-    @Inject(method = "aiStep", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/LivingEntity;jumping:Z"))
+    @Inject(method = "aiStep", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/LivingEntity;jumping:Z", opcode = Opcodes.GETFIELD))
     private void hookAirJump(CallbackInfo callbackInfo) {
         if (ModuleAirJump.INSTANCE.getAllowJump() && jumping && noJumpDelay == 0) {
             this.jumpFromGround();
@@ -255,9 +262,9 @@ public abstract class MixinLivingEntity extends MixinEntity {
     @Unique
     private boolean previousElytra = false;
 
-    @Inject(method = "updateFallFlying", at = @At("TAIL"))
+    @Inject(method = "aiStep", at = @At("TAIL"))
     public void recastIfLanded(CallbackInfo callbackInfo) {
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return;
         }
 
@@ -277,7 +284,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
      */
     @ModifyExpressionValue(method = "updateFallFlyingMovement", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;getXRot()F"))
     private float hookModifyFallFlyingPitch(float original) {
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return original;
         }
 
@@ -292,8 +299,8 @@ public abstract class MixinLivingEntity extends MixinEntity {
     }
 
     @Inject(method = "spawnItemParticles", at = @At("HEAD"), cancellable = true)
-    private void hookEatParticles(ItemStack stack, int count, CallbackInfo ci) {
-        if (stack.getComponents().has(DataComponents.FOOD) && !ModuleAntiBlind.canRender(DoRender.EAT_PARTICLES)) {
+    private void hookEatParticles(ItemStack itemStack, int count, CallbackInfo ci) {
+        if (itemStack.getComponents().has(DataComponents.FOOD) && !ModuleAntiBlind.canRender(DoRender.EAT_PARTICLES)) {
             ci.cancel();
         }
     }
@@ -303,7 +310,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
      */
     @ModifyExpressionValue(method = "updateFallFlyingMovement", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;getLookAngle()Lnet/minecraft/world/phys/Vec3;"))
     private Vec3 hookModifyFallFlyingRotationVector(Vec3 original) {
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return original;
         }
 
@@ -322,7 +329,7 @@ public abstract class MixinLivingEntity extends MixinEntity {
 
     @Inject(method = "isFallFlying", at = @At("RETURN"), cancellable = true)
     private void hookIsGliding(CallbackInfoReturnable<Boolean> cir) {
-        if ((Object) this != Minecraft.getInstance().player) {
+        if (!liquid_bounce$isClientPlayer()) {
             return;
         }
 
@@ -348,20 +355,59 @@ public abstract class MixinLivingEntity extends MixinEntity {
         var maxHealth = this.getMaxHealth();
         var newHealth = Math.clamp(health, 0.0F, maxHealth);
 
-        if (oldHealth != newHealth) {
+        if (oldHealth != newHealth && !((Object) this instanceof SimulatedPlayer)) {
             EventManager.INSTANCE.callEvent(new EntityHealthUpdateEvent((LivingEntity) (Object) this, oldHealth, newHealth, maxHealth));
         }
     }
 
     @Inject(method = "setItemSlot", at = @At("HEAD"))
-    private void hookEquipmentChange(EquipmentSlot slot, ItemStack stack, CallbackInfo ci) {
-        EventManager.INSTANCE.callEvent(new EntityEquipmentChangeEvent((LivingEntity) (Object) this, slot, stack));
+    private void hookEquipmentChange(EquipmentSlot slot, ItemStack itemStack, CallbackInfo ci) {
+        EventManager.INSTANCE.callEvent(new EntityEquipmentChangeEvent((LivingEntity) (Object) this, slot, itemStack));
     }
 
-    @ModifyExpressionValue(method = "getCurrentSwingDuration", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/component/SwingAnimation;duration()I"), require = 0)
-    private int hookSwingSpeed(int duration) {
-        var animations = ModuleAnimations.INSTANCE;
-        return animations.getRunning() ? animations.getSwingDuration() : duration;
+    @ModifyExpressionValue(method = "getModifiedSwingDuration", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/component/SwingAnimation;duration()I"))
+    private int hookSwingDurationItem(int duration) {
+        return liquid_bounce$tweaksSwingDuration() && GlobalSettingsViewModel.SwingDuration.INSTANCE.getIgnoreItem()
+            ? SwingAnimation.DEFAULT.duration() : duration;
+    }
+
+    @ModifyExpressionValue(method = "getModifiedSwingDuration", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/effect/MobEffectUtil;hasDigSpeed(Lnet/minecraft/world/entity/LivingEntity;)Z"))
+    private boolean hookSwingDurationHaste(boolean hasDigSpeed) {
+        return hasDigSpeed && !(liquid_bounce$tweaksSwingDuration() && GlobalSettingsViewModel.SwingDuration.INSTANCE.getIgnoreHaste());
+    }
+
+    @ModifyExpressionValue(method = "getModifiedSwingDuration", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;hasEffect(Lnet/minecraft/core/Holder;)Z"))
+    private boolean hookSwingDurationMiningFatigue(boolean hasMiningFatigue) {
+        return hasMiningFatigue && !(liquid_bounce$tweaksSwingDuration() && GlobalSettingsViewModel.SwingDuration.INSTANCE.getIgnoreMiningFatigue());
+    }
+
+    @ModifyReturnValue(method = "getModifiedSwingDuration", at = @At("RETURN"))
+    private int hookSwingDuration(int duration) {
+        return liquid_bounce$tweaksSwingDuration() ? GlobalSettingsViewModel.SwingDuration.INSTANCE.scale(duration) : duration;
+    }
+
+    @Unique
+    private boolean liquid_bounce$tweaksSwingDuration() {
+        return GlobalSettingsViewModel.SwingDuration.INSTANCE.getRunning() && liquid_bounce$isClientPlayer();
+    }
+
+    @Inject(method = "swing", at = @At(value = "HEAD"), cancellable = true)
+    private void noSwing(InteractionHand hand, SwingAnimation animation, boolean sendToSwingingEntity, CallbackInfoReturnable<Boolean> cir) {
+        if (ModuleNoSwing.INSTANCE.shouldHideForClient() && liquid_bounce$isClientPlayer()) {
+            cir.cancel();
+        }
+    }
+
+    @ModifyExpressionValue(method = "handleDamageEvent", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;getHurtSound(Lnet/minecraft/world/damagesource/DamageSource;)Lnet/minecraft/sounds/SoundEvent;"))
+    private SoundEvent hookHitFxSound(SoundEvent original) {
+        if (liquid_bounce$isClientPlayer() && ModuleHitFX.INSTANCE.getRunning()) {
+            var hitFxSound = ModuleHitFX.INSTANCE.getSelfSound();
+            if (hitFxSound != null) {
+                return hitFxSound;
+            }
+        }
+
+        return original;
     }
 
 }

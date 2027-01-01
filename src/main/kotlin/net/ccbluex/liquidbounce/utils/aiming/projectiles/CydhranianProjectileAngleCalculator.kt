@@ -19,22 +19,23 @@
 
 package net.ccbluex.liquidbounce.utils.aiming.projectiles
 
+import net.ccbluex.agent.simulation.PositionExtrapolation
 import net.ccbluex.fastutil.component1
 import net.ccbluex.fastutil.component2
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.ModuleProjectileAimbot
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.DebuggedLineSegment
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugGeometry
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.entity.PositionExtrapolation
 import net.ccbluex.liquidbounce.utils.math.findFunctionMinimumByBisect
 import net.ccbluex.liquidbounce.utils.math.withLength
 import net.ccbluex.liquidbounce.utils.render.trajectory.TrajectoryInfo
 import net.minecraft.world.entity.EntityDimensions
 import net.minecraft.world.phys.Vec3
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.ln
 import kotlin.math.pow
-import kotlin.math.round
 
 /**
  * Implements the angle calculator described by Cydhra
@@ -43,7 +44,7 @@ import kotlin.math.round
  * This is currently used as the flagship implementation. When the distance between the source and target pos is low,
  * this implementation often malfunctions. Use a backup calculator for low distances instead.
  */
-object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
+object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator {
     /**
      * @param sourcePos the position the projectile originates from (usually the player's eyePos)
      */
@@ -53,7 +54,13 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
         targetPosFunction: PositionExtrapolation,
         targetShape: EntityDimensions
     ): Rotation? {
-        val calculatedLookVec = predictArrowDirection(projectileInfo, sourcePos, targetShape, targetPosFunction)
+        val flightInfo = if (projectileInfo.trajectoryType().requiresInitialTickCorrection) {
+            projectileInfo.copy(initialVelocity = projectileInfo.initialVelocity * projectileInfo.drag)
+        } else {
+            projectileInfo
+        }
+        val calculatedLookVec =
+            predictArrowDirection(flightInfo, sourcePos, targetShape, targetPosFunction, projectileInfo.drift())
 
         return calculatedLookVec?.let(Rotation::fromRotationVec)
     }
@@ -62,43 +69,45 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
         trajectoryInfo: TrajectoryInfo,
         enemyPosition: Vec3,
         playerHeadPosition: Vec3,
-        time: Double
+        time: Double,
+        drift: Vec3,
     ): Vec3 {
         val vA = trajectoryInfo.initialVelocity
         val resistanceFactor = trajectoryInfo.drag
         val g = trajectoryInfo.gravity
+        val driftTime = (resistanceFactor.pow(time) - 1) / (resistanceFactor - 1)
 
         return Vec3(
-            (enemyPosition.x - playerHeadPosition.x) * (resistanceFactor - 1)
+            (enemyPosition.x - playerHeadPosition.x - drift.x * driftTime) * (resistanceFactor - 1)
                 / (vA * (resistanceFactor.pow(time) - 1)),
 
-            (enemyPosition.y - playerHeadPosition.y) * (resistanceFactor - 1)
+            (enemyPosition.y - playerHeadPosition.y - drift.y * driftTime) * (resistanceFactor - 1)
                 / (vA * (resistanceFactor.pow(time) - 1)) + g * (resistanceFactor.pow(time)
                 - resistanceFactor * time + time - 1)
                 / (vA * (resistanceFactor - 1) * (resistanceFactor.pow(time) - 1)),
 
-            (enemyPosition.z - playerHeadPosition.z) * (resistanceFactor - 1)
+            (enemyPosition.z - playerHeadPosition.z - drift.z * driftTime) * (resistanceFactor - 1)
                 / (vA * (resistanceFactor.pow(time) - 1))
         )
     }
 
     private fun getVelocityOnImpact(trajectoryInfo: TrajectoryInfo, ticksPassed: Double, initialDir: Vec3): Vec3 {
-        val d_x = initialDir.x
-        val d_y = initialDir.y
-        val d_z = initialDir.z
+        val dX = initialDir.x
+        val dY = initialDir.y
+        val dZ = initialDir.z
 
-        val r_proj = trajectoryInfo.drag
-        val v_proj = trajectoryInfo.initialVelocity
+        val rProj = trajectoryInfo.drag
+        val vProj = trajectoryInfo.initialVelocity
         val g = trajectoryInfo.gravity
         val t = ticksPassed
 
-        val fResistance = r_proj - 1
+        val fResistance = rProj - 1
 
         return Vec3(
-            (d_x * r_proj.pow(t) * ln(r_proj) * v_proj) / fResistance,
-            (d_y * fResistance * r_proj.pow(t) * ln(r_proj) * v_proj - g * (r_proj.pow(t) * ln(r_proj) - r_proj + 1))
+            (dX * rProj.pow(t) * ln(rProj) * vProj) / fResistance,
+            (dY * fResistance * rProj.pow(t) * ln(rProj) * vProj - g * (rProj.pow(t) * ln(rProj) - rProj + 1))
                 / fResistance.pow(2),
-            (d_z * r_proj.pow(t) * ln(r_proj) * v_proj) / fResistance
+            (dZ * rProj.pow(t) * ln(rProj) * vProj) / fResistance
         )
     }
 
@@ -110,14 +119,18 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
         playerHeadPosition: Vec3,
         positionFunction: PositionExtrapolation,
         defaultBoxOffset: Vec3,
+        drift: Vec3,
     ): Double? {
-        val distance = positionFunction.getPositionInTicks(0.0).subtract(playerHeadPosition).length()
+        val line = positionFunction.getPositionInTicks(0.0).subtract(playerHeadPosition)
+        val distance = line.length()
+        val speed = trajectoryInfo.initialVelocity
+        val closingSpeed = (speed + drift.dot(line) / distance).coerceAtLeast(speed / 2)
 
         // The max travel time which we expect the arrow to fly. The bisect function expects only
         // one minimum (= one solution). In most cases, there are actually two solutions. We don't want the second
         // solution as involves longer flight times than the first solution. This maximum guarantees that the found
         // solution may only take 75% longer than the straight line to the target.
-        val maxTravelTime = distance / trajectoryInfo.initialVelocity * 1.75
+        val maxTravelTime = distance / closingSpeed * 1.75
 
         // Calculate how long the arrow would need to travel to hit the entity with the given position function.
         val (ticks, delta) = findFunctionMinimumByBisect(0.0, maxTravelTime) { ticks ->
@@ -125,7 +138,8 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
                 trajectoryInfo,
                 enemyPosition = positionFunction.getPositionInTicks(ticks).add(defaultBoxOffset),
                 playerHeadPosition = playerHeadPosition,
-                time = ticks
+                time = ticks,
+                drift = drift,
             )
 
             abs(newLimit.length() - 1)
@@ -144,18 +158,16 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
         playerHeadPosition: Vec3,
         targetDimensions: EntityDimensions,
         positionFunction: PositionExtrapolation,
+        drift: Vec3,
     ): Vec3? {
-        val defaultBoxOffset = Vec3(
-            targetDimensions.width * 0.5,
-            targetDimensions.height * 0.5,
-            targetDimensions.width * 0.5
-        )
+        val defaultBoxOffset = Vec3(0.0, targetDimensions.height * 0.5, 0.0)
 
         val ticksUntilImpact = calculatePossibleTravelTimeToTarget(
             trajectoryInfo,
             playerHeadPosition,
             positionFunction,
-            defaultBoxOffset
+            defaultBoxOffset,
+            drift
         ) ?: return null
 
         val entityPositionOnImpact = positionFunction.getPositionInTicks(ticksUntilImpact)
@@ -164,18 +176,23 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
             trajectoryInfo,
             enemyPosition = entityPositionOnImpact.add(defaultBoxOffset),
             playerHeadPosition = playerHeadPosition,
-            time = ticksUntilImpact
+            time = ticksUntilImpact,
+            drift = drift,
         )
 
-        val directionOnImpact = getVelocityOnImpact(trajectoryInfo, ticksUntilImpact, finalDirection).normalize()
+        val directionOnImpact = getVelocityOnImpact(
+            trajectoryInfo,
+            ticksUntilImpact,
+            finalDirection.add(drift.scale(1 / trajectoryInfo.initialVelocity))
+        ).normalize()
 
-        ModuleDebug.debugGeometry(
-            ModuleProjectileAimbot, "inboundDirection", ModuleDebug.DebuggedLineSegment(
+        ModuleProjectileAimbot.debugGeometry("inboundDirection") {
+            DebuggedLineSegment(
                 entityPositionOnImpact,
                 entityPositionOnImpact.add(directionOnImpact.withLength(2.0)),
                 Color4b.BLUE
             )
-        )
+        }
 
         val finalTargetPos = ProjectileTargetPointFinder.findHittablePosition(
             playerHeadPosition,
@@ -185,7 +202,22 @@ object CydhranianProjectileAngleCalculator: ProjectileAngleCalculator() {
                 .inflate(trajectoryInfo.hitboxRadius)
         ) ?: return null
 
-        return getDirectionByTime(trajectoryInfo, finalTargetPos, playerHeadPosition, round(ticksUntilImpact))
+        var hitPos = finalTargetPos
+        var hitTicks = ticksUntilImpact
+        repeat(2) {
+            val ticksToBox = ceil(hitTicks + trajectoryInfo.hitboxRadius / trajectoryInfo.initialVelocity)
+            hitPos = positionFunction.getPositionInTicks(ticksToBox)
+                .add(finalTargetPos.subtract(entityPositionOnImpact))
+            hitTicks = calculatePossibleTravelTimeToTarget(
+                trajectoryInfo,
+                playerHeadPosition,
+                PositionExtrapolation.constant(hitPos),
+                Vec3.ZERO,
+                drift
+            ) ?: return null
+        }
+
+        return getDirectionByTime(trajectoryInfo, hitPos, playerHeadPosition, hitTicks, drift)
     }
 
 

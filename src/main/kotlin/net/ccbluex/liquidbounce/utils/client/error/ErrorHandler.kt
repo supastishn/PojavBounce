@@ -27,11 +27,21 @@ import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.minecraft.util.Util
 import net.minecraft.util.Util.OS.WINDOWS
-import org.lwjgl.util.tinyfd.TinyFileDialogs
+import org.lwjgl.sdl.SDLMessageBox.SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT
+import org.lwjgl.sdl.SDLMessageBox.SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT
+import org.lwjgl.sdl.SDLMessageBox.SDL_MESSAGEBOX_ERROR
+import org.lwjgl.sdl.SDLMessageBox.SDL_ShowMessageBox
+import org.lwjgl.sdl.SDLMessageBox.SDL_ShowSimpleMessageBox
+import org.lwjgl.sdl.SDL_MessageBoxButtonData
+import org.lwjgl.sdl.SDL_MessageBoxData
+import org.lwjgl.system.MemoryStack
+import org.lwjgl.system.MemoryUtil
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.div
 import kotlin.math.min
 import kotlin.system.exitProcess
+
+internal const val ISSUE_URL = "https://github.com/CCBlueX/LiquidBounce/issues/new?template=bug_report.yml"
 
 private val MAX_STACKTRACE_LINES = when (Util.getPlatform()) {
     WINDOWS -> 3
@@ -47,8 +57,7 @@ class ErrorHandler private constructor(
     private val additionalMessage: String? = null,
     private val needToReport: Boolean = true
 ) {
-    companion object {
-        @JvmStatic
+    companion {
         @JvmOverloads
         fun fatal(
             error: Throwable,
@@ -56,7 +65,7 @@ class ErrorHandler private constructor(
             needToReport: Boolean = true,
             additionalMessage: String? = null,
         ): Nothing {
-            val finalQuickFix = quickFix ?: QuickFix.entries.firstOrNull { it.testError(error) }
+            val finalQuickFix = quickFix ?: QuickFixes.entries.firstOrNull { it.testError(error) }
             val finalNeedToReport = if (error is ClientError) {
                 error.needToReport
             } else {
@@ -66,18 +75,35 @@ class ErrorHandler private constructor(
             ErrorHandler(error, finalQuickFix, additionalMessage, finalNeedToReport).apply {
                 logger.error("An error occurred!", error)
 
-                if (buildAndShowMessage()) {
-                    browseUrl("https://github.com/CCBlueX/LiquidBounce/issues/new?template=bug_report.yml")
+                if (System.getenv("CI").isNullOrEmpty()) {
+                    val report = ErrorReport(error, additionalMessage)
+                    ErrorScreen.takeOver(report, quickFixText(), finalNeedToReport, ::exitWithMessage)
                 }
-
-                exitProcess(1)
+                exitWithMessage()
             }
         }
     }
 
+    private fun exitWithMessage(): Nothing {
+        if (LiquidBounce.hasStartedLate) {
+            throw error
+        }
+
+        if (buildAndShowMessage()) {
+            browseUrl(ISSUE_URL)
+        }
+        exitProcess(1)
+    }
+
+    private fun quickFixText(): String? {
+        quickFix ?: return null
+        quickFix()
+        return builder.toString().trimEnd().also { builder.setLength(0) }
+    }
+
     private inline val title get() = "${LiquidBounce.CLIENT_NAME} Nextgen"
 
-    private val builder = java.lang.StringBuilder()
+    private val builder = StringBuilder()
 
     private inline fun header(): StringBuilder = builder.append(
         "$title has encountered an error!"
@@ -206,22 +232,39 @@ class ErrorHandler private constructor(
                 false
             }
 
-            needToReport -> {
-                TinyFileDialogs.tinyfd_messageBox(
-                    title,
-                    message,
-                    "yesno",
-                    "error",
-                    true
+            needToReport -> MemoryStack.stackPush().use { stack ->
+                val buttons = SDL_MessageBoxButtonData.calloc(2, stack).also { buf ->
+                    buf[0].set(
+                        SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,
+                        1,
+                        stack.UTF8("Yes"),
+                    )
+                    buf[1].set(
+                        SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,
+                        0,
+                        stack.UTF8("No"),
+                    )
+                }
+
+                val messageBoxData = SDL_MessageBoxData.calloc(stack).set(
+                    SDL_MESSAGEBOX_ERROR,
+                    MemoryUtil.NULL,
+                    stack.UTF8(title),
+                    stack.UTF8(message),
+                    buttons,
+                    null,
                 )
+
+                val buttonIdBuf = stack.mallocInt(1)
+                SDL_ShowMessageBox(messageBoxData, buttonIdBuf) && buttonIdBuf.get(0) == 1
             }
+
             else -> {
-                TinyFileDialogs.tinyfd_messageBox(
+                SDL_ShowSimpleMessageBox(
+                    SDL_MESSAGEBOX_ERROR,
                     title,
                     message,
-                    "ok",
-                    "error",
-                    true
+                    MemoryUtil.NULL,
                 )
 
                 false
@@ -236,7 +279,7 @@ private inline fun Appendable.appendQuickFixInstructionStep(
 ): Appendable = apply {
     steps
         .map {
-            if (!it.endsWith(".")) {
+            if (!it.endsWith('.')) {
                 "$it."
             } else {
                 it

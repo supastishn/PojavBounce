@@ -20,9 +20,10 @@ package net.ccbluex.liquidbounce.features.module.modules.world
 
 import it.unimi.dsi.fastutil.booleans.BooleanDoubleImmutablePair
 import it.unimi.dsi.fastutil.doubles.DoubleLongPair
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.global.GlobalSettingsTarget
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.utils.block.hole.Hole
@@ -33,13 +34,11 @@ import net.ccbluex.liquidbounce.utils.block.placer.BlockPlacer
 import net.ccbluex.liquidbounce.utils.collection.Filter
 import net.ccbluex.liquidbounce.utils.collection.blockSortedSetOf
 import net.ccbluex.liquidbounce.utils.collection.getSlot
-import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
+import net.ccbluex.liquidbounce.utils.combat.CustomTargets
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.item.getBlock
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.ccbluex.liquidbounce.utils.math.expendToBlockBox
-import net.ccbluex.liquidbounce.utils.math.from
-import net.ccbluex.liquidbounce.utils.math.iterate
+import net.ccbluex.liquidbounce.utils.math.expandToBoundingBox
 import net.ccbluex.liquidbounce.utils.math.sq
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.Entity
@@ -91,6 +90,8 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
         allowSupportPlacements = false
     ))
 
+    private val customTargets = tree(CustomTargets(this, GlobalSettingsTarget.combat))
+
     private val range: Int get() = ceil(max(placer.range, placer.wallRange)).toInt()
 
     override fun horizontalDistance(): Int = range
@@ -108,15 +109,17 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
     @Suppress("unused")
     private val targetUpdater = handler<RotationUpdateEvent> {
         // all holes, if required 1x1 holes filtered out
-        val holes = HoleTracker.holes.filter { Features.ONLY_ONE_BY_ONE !in features || it.type == Hole.Type.ONE_ONE }
+        val holes = HoleTracker.holes.filter { Features.ONLY_ONE_BY_ONE !in features || it is Hole.OneByOne }
 
         val blockPos = player.blockPosition()
         val selfInHole = holes.any { it.contains(blockPos) }
         if (Features.ONLY_WHEN_SELF_IN_HOLE in features && !selfInHole) {
+            // The placer keeps working from its queue, so the queue has to be emptied for this to stop.
+            placer.clear()
             return@handler
         }
 
-        val selfRegion = blockPos.expendToBlockBox(fillArea, fillArea, fillArea)
+        val selfRegion = blockPos.expandToBoundingBox(fillArea, fillArea, fillArea)
 
         val blocks = linkedSetOf<BlockPos>()
         val holeContext = HoleContext(holes, selfInHole, selfRegion, blocks)
@@ -130,8 +133,8 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
             }
 
             // the range in which entities are considered as a target
-            val range = this.range.sq() + 10.0
-            collectHolesSmart(range, holeContext, availableItems)
+            val rangeSqr = this.range.sq() + 10.0
+            collectHolesSmart(rangeSqr, holeContext, availableItems)
         }
 
         placer.update(blocks)
@@ -152,23 +155,23 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
     @Suppress("ComplexCondition")
     private fun collectHolesSimple(holeContext: HoleContext) {
         holeContext.holes.forEach { hole ->
-            val y = hole.positions.from.y + 1.0
+            val y = hole.pos.y + 1.0
             if (Features.PREVENT_SELF_FILL !in features
                 || y > player.y
                 || holeContext.selfInHole
                 || !hole.positions.intersects(holeContext.selfRegion)
             ) {
-                hole.positions.iterate().mapTo(holeContext.blocks) { it.immutable() }
+                hole.asList().toCollection(holeContext.blocks)
             }
         }
     }
 
-    private fun collectHolesSmart(range: Double, holeContext: HoleContext, availableItems: Int) {
+    fun collectHolesSmart(rangeSqr: Double, holeContext: HoleContext, availableItems: Int) {
         val checkedHoles = hashSetOf<Hole>()
         var remainingItems = availableItems
 
         world.entitiesForRendering().forEach { entity ->
-            if (entity.distanceToSqr(player) > range || entity == player || !entity.shouldBeAttacked()) {
+            if (entity.distanceToSqr(player) > rangeSqr || entity === player || !customTargets.shouldAttack(entity)) {
                 return@forEach
             }
 
@@ -183,7 +186,7 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
 
             found.sortedByDescending { it.leftDouble() }
                 .mapTo(holeContext.blocks) { BlockPos.of(it.rightLong()) }
-            if (remainingItems <= 0) {
+            if (remainingItems <= 0 && !player.abilities.instabuild) {
                 return
             }
         }
@@ -196,8 +199,8 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
         remainingItems: Int,
         found: MutableSet<DoubleLongPair>
     ): Int {
-        var remainingItems1 = remainingItems
-        val region = entity.blockPosition().expendToBlockBox(fillArea, fillArea, fillArea)
+        var itemsAfterHoles = remainingItems
+        val region = entity.blockPosition().expandToBoundingBox(fillArea, fillArea, fillArea)
 
         holeContext.holes.forEach { hole ->
             if (hole in checkedHoles) {
@@ -209,24 +212,24 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
                 return@forEach
             }
 
-            val holeSize = hole.type.size
-            remainingItems1 -= holeSize
-            if (remainingItems1 < 0 && !player.abilities.instabuild) {
-                remainingItems1 += holeSize
+            val holeSize = hole.size
+            itemsAfterHoles -= holeSize
+            if (itemsAfterHoles < 0 && !player.abilities.instabuild) {
+                itemsAfterHoles += holeSize
                 return@forEach
             }
 
             checkedHoles += hole
-            hole.positions.iterate().mapTo(found) {
+            hole.asList().mapTo(found) {
                 DoubleLongPair.of(valid.rightDouble(), it.asLong())
             }
 
-            if (remainingItems1 == 0 && !player.abilities.instabuild) {
+            if (itemsAfterHoles == 0 && !player.abilities.instabuild) {
                 return 0
             }
         }
 
-        return remainingItems
+        return itemsAfterHoles
     }
 
     private fun isValidHole(
@@ -236,7 +239,7 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
         selfInHole: Boolean,
         selfRegion: BoundingBox
     ) : BooleanDoubleImmutablePair {
-        val y = hole.positions.from.y + 1.0
+        val y = hole.pos.y + 1.0
         val movingTowardsHole = isMovingTowardsHole(hole, entity)
         val requirementsMet = movingTowardsHole.firstBoolean() && hole.positions.intersects(region) && y <= entity.y
 
@@ -250,7 +253,7 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
     }
 
     private fun isMovingTowardsHole(hole: Hole, entity: Entity): BooleanDoubleImmutablePair {
-        val holePos = hole.positions.from.center
+        val holePos = hole.positions.center
         val velocity = entity.position().subtract(entity.xo, entity.yo, entity.zo)
         val playerPos = entity.position()
 
@@ -267,7 +270,7 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
     }
 
     @JvmRecord
-    private data class HoleContext(
+    data class HoleContext(
         val holes: List<Hole>,
         val selfInHole: Boolean,
         val selfRegion: BoundingBox,
@@ -275,8 +278,8 @@ object ModuleHoleFiller : ClientModule("HoleFiller", ModuleCategories.WORLD), Ho
     )
 
     private enum class Features(
-        override val choiceName: String
-    ) : NamedChoice {
+        override val tag: String
+    ) : Tagged {
         /**
          * When enabled, only places when entities are about to enter a hole, otherwise fills all holes.
          */

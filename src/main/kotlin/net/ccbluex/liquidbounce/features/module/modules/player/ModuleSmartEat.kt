@@ -18,7 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.player
 
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.events.PlayerInteractedItemEvent
@@ -31,10 +32,13 @@ import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.inventory.heldSlotForUse
+import net.ccbluex.liquidbounce.utils.inventory.takesUseKey
 import net.ccbluex.liquidbounce.utils.item.foodComponent
 import net.ccbluex.liquidbounce.utils.item.getPotionEffects
 import net.ccbluex.liquidbounce.utils.item.isMiningTool
 import net.ccbluex.liquidbounce.utils.sorting.ComparatorChain
+import net.minecraft.client.gui.render.GuiRenderer
 import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.resources.Identifier
 import net.minecraft.world.InteractionResult
@@ -42,6 +46,8 @@ import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.ItemUseAnimation
 import net.minecraft.world.item.Items
+import java.util.Comparator.comparing
+import java.util.Comparator.comparingInt
 
 /**
  * SmartEat module
@@ -66,16 +72,17 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
         private val comparator = ComparatorChain<Pair<HotbarItemSlot, FoodEstimationData>>(
             // If there is an indication for a special item, we should use it. Items with lower health threshold
             // are preferred since their usage is probably more urgent.
-            compareByDescending { it.second.healthThreshold },
-            compareBy { it.second.restoredHunger },
+            comparingInt { it.second.healthThreshold.inv() },
+            comparingInt { it.second.restoredHunger },
             // Use the closest slot
-            Comparator.comparing({ it.first }, HotbarItemSlot.PREFER_NEARBY),
+            comparing({ it.first }, HotbarItemSlot.PREFER_NEARBY),
             // Just for stabilization reasons
-            compareBy { SilentHotbar.serversideSlot }
+            comparingInt { SilentHotbar.serversideSlot }
         )
 
         fun findBestFood(): HotbarItemSlot? {
             return Slots.OffhandWithHotbar
+                .filter { it.heldSlotForUse != null }
                 .mapNotNull { slot -> getFoodEstimationData(slot.itemStack)?.let { slot to it } }
                 .maxWithOrNull(comparator)?.first
         }
@@ -90,7 +97,7 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
             val prefersHealthPot = player.health <= preferHealthPotHealth
 
             return when {
-                prefersGapples && item == Items.POTION -> {
+                prefersHealthPot && item == Items.POTION -> {
                     val hasHealthEffect =
                         itemStack.getPotionEffects().any {
                             it.effect == MobEffects.INSTANT_HEALTH
@@ -102,9 +109,9 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
                         null
                     }
                 }
-                prefersHealthPot && item == Items.GOLDEN_APPLE -> {
+                prefersGapples && item == Items.GOLDEN_APPLE -> {
                     FoodEstimationData(
-                        healthThreshold = preferHealthPotHealth.toInt(),
+                        healthThreshold = preferGappleHealth.toInt(),
                         restoredHunger = itemStack.foodComponent!!.nutrition
                     )
                 }
@@ -121,8 +128,8 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
         }
     }
 
-    private object SilentOffhand : ToggleableConfigurable(this, "SilentOffhand", true) {
-        private object RenderSlot : ToggleableConfigurable(this, "RenderSlot", true) {
+    private object SilentOffhand : ToggleableValueGroup(this, "SilentOffhand", true) {
+        private object RenderSlot : ToggleableValueGroup(this, "RenderSlot", true) {
 
             private val offset by int("Offset", 40, 30..70)
 
@@ -136,9 +143,9 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
                 val scaledHeight = dc.guiHeight()
                 val i: Int = scaledWidth / 2
                 val x = i - 91 - 26 - offset
-                val y = scaledHeight - 16 - 3
-                dc.renderItemDecorations(mc.font, currentFood.itemStack, x, y)
-                dc.renderItem(currentFood.itemStack, x, y)
+                val y = scaledHeight - GuiRenderer.DEFAULT_ITEM_SIZE - 3
+                dc.itemDecorations(mc.font, currentFood.itemStack, x, y)
+                dc.item(currentFood.itemStack, x, y)
                 dc.blitSprite(
                     RenderPipelines.GUI_TEXTURED,
                     HOTBAR_OFFHAND_LEFT_TEXTURE, i - 91 - 29 - offset,
@@ -184,15 +191,15 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
         }
 
         @Suppress("unused")
-        private val tickHandler = tickHandler {
+        private val tickHandler = handler<GameTickEvent> {
             val useAction = player.useItem.useAnimation
 
             if (useAction != ItemUseAnimation.EAT && useAction != ItemUseAnimation.DRINK) {
-                return@tickHandler
+                return@handler
             }
 
             if (!SilentHotbar.isSlotModifiedBy(this@SilentOffhand)) {
-                return@tickHandler
+                return@handler
             }
 
             // if we are already eating, we want to keep the silent slot
@@ -203,12 +210,15 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
             tree(RenderSlot)
         }
 
+        override fun onDisabled() {
+            SilentHotbar.resetSlot(this)
+        }
     }
 
-    private object AutoEat : ToggleableConfigurable(this, "AutoEat", true) {
+    private object AutoEat : ToggleableValueGroup(this, "AutoEat", true) {
 
         private val minHunger by int("MinHunger", 15, 0..20)
-        private var forceUseKey = false
+        private var usedSlot: HotbarItemSlot? = null
 
         @Suppress("unused")
         private val tickHandler = tickHandler {
@@ -223,23 +233,28 @@ object ModuleSmartEat : ClientModule("SmartEat", ModuleCategories.PLAYER) {
                     player.foodData.foodLevel > minHunger
                 }
 
-                forceUseKey = false
+                usedSlot = null
             }
         }
 
         @Suppress("unused")
         private val keyBindIsPressedHandler = handler<KeybindIsPressedEvent> { event ->
-            if (event.keyBinding == mc.options.keyUse && forceUseKey) {
+            if (event.keyBinding == mc.options.keyUse && usedSlot?.takesUseKey == true) {
                 CombatManager.pauseCombatForAtLeast(combatPauseTime)
                 event.isPressed = true
             }
         }
 
-        fun eat() {
-            val currentBestFood = Estimator.findBestFood() ?: return
+        override fun onDisabled() {
+            SilentHotbar.resetSlot(this)
+        }
 
-            SilentHotbar.selectSlotSilently(AutoEat, currentBestFood, swapBackDelay)
-            forceUseKey = true
+        fun eat() {
+            val currentBestFood = Estimator.findBestFood()
+            usedSlot = currentBestFood
+
+            val heldSlot = currentBestFood?.heldSlotForUse ?: return
+            SilentHotbar.selectSlotSilently(AutoEat, heldSlot, swapBackDelay)
         }
 
     }

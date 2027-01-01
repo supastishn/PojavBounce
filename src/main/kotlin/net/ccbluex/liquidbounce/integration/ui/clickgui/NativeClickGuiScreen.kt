@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.integration.ui.clickgui
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import net.ccbluex.liquidbounce.config.ConfigSystem
@@ -1347,7 +1348,7 @@ class NativeClickGuiScreen(private val parent: Screen? = null) : Screen("ClickGU
 
                                     val startThumbX = sliderX + (sliderWidth * startFrac)
                                     val endThumbX = sliderX + (sliderWidth * endFrac)
-                                    if (kotlin.math.abs(mouseX - startThumbX) < kotlin.math.abs(mouseX - endThumbX)) 0 else 1
+                                    if (abs(mouseX - startThumbX) < abs(mouseX - endThumbX)) 0 else 1
                                 } else {
                                     0
                                 }

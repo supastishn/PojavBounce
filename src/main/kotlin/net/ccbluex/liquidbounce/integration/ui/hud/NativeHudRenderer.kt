@@ -32,7 +32,7 @@ import net.ccbluex.liquidbounce.utils.render.Alignment
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import java.awt.Color
 
-object NativeHudRenderer : EventListener {
+internal object NativeHudRenderer : EventListener {
 
     private val watermark = TextComponent("Watermark", Alignment.ScreenAxisX.LEFT)
     private val moduleList = TextComponent("ArrayList", Alignment.ScreenAxisX.RIGHT)

@@ -32,6 +32,7 @@ import net.ccbluex.liquidbounce.utils.text.asText
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.util.ARGB
 
 /**
@@ -277,7 +278,7 @@ class NativeThemeManagerScreen(private val parent: Screen?) : Screen("Theme Mana
         return fontRenderer.getStringWidth(text.asText(), scale = fontScale, shadow = true)
     }
 
-    override fun mouseClicked(click: net.minecraft.client.input.MouseButtonEvent, doubled: Boolean): Boolean {
+    override fun mouseClicked(click: MouseButtonEvent, doubled: Boolean): Boolean {
         val mouseX = click.x.toInt()
         val mouseY = click.y.toInt()
         val listX = LIST_PADDING

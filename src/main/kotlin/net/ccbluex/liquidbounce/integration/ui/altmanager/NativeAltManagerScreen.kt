@@ -18,9 +18,13 @@
  */
 package net.ccbluex.liquidbounce.integration.ui.altmanager
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import net.ccbluex.liquidbounce.api.core.ioScope
+import net.ccbluex.liquidbounce.event.EventListener
+import net.ccbluex.liquidbounce.event.events.AccountManagerAdditionResultEvent
+import net.ccbluex.liquidbounce.event.events.AccountManagerLoginResultEvent
 import net.ccbluex.liquidbounce.features.account.AccountManager
 import net.ccbluex.liquidbounce.features.account.CrackedAccount
 import net.ccbluex.liquidbounce.features.account.MicrosoftAccount
@@ -36,6 +40,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.util.ARGB
 
 /**
@@ -58,7 +63,9 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
     private var statusMessage = ""
     private var statusColor = COLOR_WHITE
 
-    companion object {
+    private var busy = false
+
+    private companion object : EventListener {
         private const val ACCOUNT_ROW_HEIGHT = 24
         private const val LIST_TOP = 50
         private const val LIST_PADDING = 20
@@ -69,6 +76,35 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         private val COLOR_CYAN = Color4b(0, 255, 255, 255)
         private val COLOR_GRAY = Color4b(170, 170, 170, 255)
         private val COLOR_YELLOW = Color4b(255, 204, 102, 255)
+    }
+
+    private fun showResult(message: String, error: String? = null) {
+        statusMessage = error ?: message
+        statusColor = if (error == null) COLOR_GREEN else COLOR_RED
+    }
+
+    private fun runAction(message: String, action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        statusMessage = message
+        statusColor = COLOR_YELLOW
+        ioScope.launch(Dispatchers.Main.immediate) {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showResult("", e.message ?: "Account operation failed")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun login(message: String, action: suspend () -> Unit) = runAction(message) {
+        on(AccountManagerLoginResultEvent::class.java) { result ->
+            mc.execute { showResult("Logged in as ${result.username}", result.error) }
+        }.use { action() }
     }
 
     override fun init() {
@@ -94,10 +130,16 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
             Button.builder("Add".asPlainText()) {
                 val username = usernameField?.value ?: ""
                 if (username.isNotEmpty()) {
-                    ioScope.launch(Dispatchers.Main.immediate) { AccountManager.newCrackedAccount(username) }
-                    usernameField?.value = ""
-                    statusMessage = "Added account: $username"
-                    statusColor = COLOR_GREEN
+                    runAction("Adding account...") {
+                        on(AccountManagerAdditionResultEvent::class.java) { result ->
+                            mc.execute {
+                                if (result.username == username && usernameField?.value == username) {
+                                    usernameField?.value = ""
+                                }
+                                showResult("Added account: ${result.username}", result.error)
+                            }
+                        }.use { AccountManager.newCrackedAccount(username) }
+                    }
                 } else {
                     statusMessage = "Enter a username first!"
                     statusColor = COLOR_RED
@@ -109,9 +151,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         // Random account button
         addRenderableWidget(
             Button.builder("Random".asPlainText()) {
-                ioScope.launch(Dispatchers.Main.immediate) { AccountManager.loginCrackedAccount(randomUsername()) }
-                statusMessage = "Generating random account..."
-                statusColor = COLOR_YELLOW
+                login("Generating random account...") { AccountManager.loginCrackedAccount(randomUsername()) }
             }.bounds(xPos, buttonY, buttonWidth, buttonHeight).build()
         )
         xPos += buttonWidth + spacing
@@ -121,9 +161,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
             Button.builder("Login".asPlainText()) {
                 if (selectedIndex >= 0 && selectedIndex < AccountManager.accounts.size) {
                     val id = selectedIndex
-                    ioScope.launch(Dispatchers.Main.immediate) { AccountManager.loginAccount(id) }
-                    statusMessage = "Logging in..."
-                    statusColor = COLOR_YELLOW
+                    login("Logging in...") { AccountManager.loginAccount(id) }
                 } else {
                     statusMessage = "Select an account first!"
                     statusColor = COLOR_RED
@@ -137,10 +175,11 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
             Button.builder("Remove".asPlainText()) {
                 if (selectedIndex >= 0 && selectedIndex < AccountManager.accounts.size) {
                     val id = selectedIndex
-                    ioScope.launch(Dispatchers.Main.immediate) { AccountManager.removeAccount(id) }
-                    statusMessage = "Removed account"
-                    statusColor = COLOR_GREEN
-                    selectedIndex = -1
+                    runAction("Removing account...") {
+                        val removed = AccountManager.removeAccount(id)
+                        selectedIndex = -1
+                        showResult("Removed account: ${removed.username}")
+                    }
                 } else {
                     statusMessage = "Select an account first!"
                     statusColor = COLOR_RED
@@ -175,8 +214,6 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         if (statusMessage.isNotEmpty()) {
             drawText(context, statusMessage, width / 2f - getTextWidth(statusMessage) / 2, height - 85f, statusColor)
         }
-
-        // Render username field
 
         super.extractRenderState(context, mouseX, mouseY, delta)
     }
@@ -264,7 +301,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         return fontRenderer.getStringWidth(text.asText(), scale = fontScale, shadow = true)
     }
 
-    override fun mouseClicked(click: net.minecraft.client.input.MouseButtonEvent, doubled: Boolean): Boolean {
+    override fun mouseClicked(click: MouseButtonEvent, doubled: Boolean): Boolean {
         val mouseX = click.x.toInt()
         val mouseY = click.y.toInt()
         val listX = LIST_PADDING
@@ -283,9 +320,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
 
                     // Double click to login
                     if (doubled) {
-                        ioScope.launch(Dispatchers.Main.immediate) { AccountManager.loginAccount(index) }
-                        statusMessage = "Logging in..."
-                        statusColor = COLOR_YELLOW
+                        login("Logging in...") { AccountManager.loginAccount(index) }
                     }
                     return true
                 }

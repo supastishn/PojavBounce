@@ -10,6 +10,9 @@
     export let name: string;
     export let icon: string | undefined;
     export let enabled: boolean;
+    // NOTE: It would be better if enabled state handling was performed by a wrapper element.
+    export let showEnabledState = true;
+    export let grayscale = false;
 
     let showingFallbackImage = false;
 
@@ -23,51 +26,54 @@
 
 <!-- svelte-ignore a11y-no-static-element-interactions -->
 <!-- svelte-ignore a11y-click-events-have-key-events -->
-<div class="item" class:has-icon={icon !== undefined}
-     on:click={() => dispatch("toggle", {enabled: !enabled, value:value})}>
+<div class="item" on:click={() => dispatch("toggle", {enabled: !enabled, value: value})}>
     {#if icon}
-        <img class="icon" class:fallback={showingFallbackImage} src="{icon}" alt={value} on:error={showFallbackIcon}/>
+        <img class="icon" class:grayscale={grayscale || showingFallbackImage} src="{icon}" alt={value}
+             on:error={showFallbackIcon}/>
     {/if}
     <div class="name">{name}</div>
-    <div class="tick">
-        {#if enabled}
-            <img src="img/clickgui/icon-tick-checked.svg" alt="enabled">
-        {:else}
-            <img src="img/clickgui/icon-tick.svg" alt="disabled">
-        {/if}
-    </div>
+    <slot/>
+    {#if showEnabledState}
+        <div class="tick">
+            {#if enabled}
+                <img src="img/clickgui/icon-tick-checked.svg" alt="enabled">
+            {:else}
+                <img src="img/clickgui/icon-tick.svg" alt="disabled">
+            {/if}
+        </div>
+    {/if}
 </div>
 
 <style lang="scss">
-  @use "../../../../colors.scss" as *;
 
   .item {
-    display: grid;
-    grid-template-columns: 1fr max-content;
+    display: flex;
     align-items: center;
     column-gap: 5px;
-    cursor: pointer;
     margin: 2px 5px 2px 0;
-
-    &.has-icon {
-      grid-template-columns: max-content 1fr max-content;
-    }
+    cursor: pointer;
   }
 
   .icon {
     height: 25px;
     width: 25px;
 
-    &.fallback {
+    &.grayscale {
       filter: grayscale(1);
     }
   }
 
   .name {
+    flex: 1;
+    min-width: 0;
     font-size: 12px;
-    color: $clickgui-text-color;
+    color: var(--clickgui-text-color);
     text-overflow: ellipsis;
     white-space: nowrap;
     overflow: hidden;
+  }
+
+  .tick {
+    display: flex;
   }
 </style>

@@ -18,11 +18,12 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.killaura
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.utils.client.isOlderThanOrEqual1_8
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.input.InputTracker.isPressedOnAny
+import net.ccbluex.liquidbounce.utils.input.InputTracker.wasMouseMovedRecently
 import net.ccbluex.liquidbounce.utils.input.InputTracker.wasPressedRecently
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.item.isAxe
@@ -34,17 +35,21 @@ import java.util.function.BooleanSupplier
 
 @Suppress("unused")
 enum class KillAuraRequirements(
-    override val choiceName: String,
-) : NamedChoice, BooleanSupplier {
+    override val tag: String,
+) : Tagged, BooleanSupplier {
     CLICK("Click"),
+    MOUSE_MOVEMENT("MouseMovement"),
     WEAPON("Weapon"),
+    EMPTY_HAND("EmptyHand"),
     VANILLA_NAME("VanillaName"),
     NOT_BREAKING("NotBreaking");
 
     override fun getAsBoolean(): Boolean =
         when (this) {
             CLICK -> mc.options.keyAttack.isPressedOnAny || mc.options.keyAttack.wasPressedRecently(250)
+            MOUSE_MOVEMENT -> wasMouseMovedRecently(100)
             WEAPON -> player.mainHandItem.isWeapon()
+            EMPTY_HAND -> player.mainHandItem.isEmpty
             VANILLA_NAME -> player.mainHandItem.customName == null
             NOT_BREAKING -> mc.gameMode?.isDestroying == false
         }

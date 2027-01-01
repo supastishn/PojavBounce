@@ -7,10 +7,11 @@
     import {flip} from "svelte/animate";
     import {fly} from "svelte/transition";
     import {convertToSpacedString, spaceSeperatedNames} from "../../../theme/theme_config";
+    import type {HudArrayListSettings} from "../components";
 
     export let settings: { [name: string]: any };
 
-    const cSettings = settings as HudArrayListSettings;
+    let cSettings = settings as HudArrayListSettings;
 
     let enabledModules: Module[] = [];
 
@@ -36,6 +37,11 @@
         await tick();
     }
 
+    $: if (cSettings !== settings) {
+        cSettings = settings as HudArrayListSettings;
+        updateEnabledModules();
+    }
+
     spaceSeperatedNames.subscribe(async () => {
         await updateEnabledModules();
     });
@@ -59,7 +65,7 @@
                 class="module"
                 style={cSettings.itemAlignment === "Left" ? "margin-right: auto;" : "margin-left: auto;"}
                 animate:flip={{ duration: 200 }}
-                transition:fly={{ x: 50, duration: 200 }}
+                transition:fly={{ x: 50, duration: 160 }}
         >
             {$spaceSeperatedNames ? convertToSpacedString(name) : name}
             {#if tag && cSettings.showTags}
@@ -70,20 +76,19 @@
 </div>
 
 <style lang="scss">
-  @use "../../../colors.scss" as *;
 
   .module {
-    background-color: rgba($arraylist-base-color, 0.68);
-    color: $arraylist-text-color;
+    background-color: var(--arraylist-background-color);
+    color: var(--arraylist-text-color);
     font-size: 14px;
     border-radius: 4px 0 0 4px;
     padding: 5px 8px;
-    border-left: solid 4px $accent-color;
+    border-left: solid 4px var(--arraylist-border-color);
     width: max-content;
     font-weight: 500;
   }
 
   .tag {
-    color: $arraylist-tag-color;
+    color: var(--arraylist-tag-color);
   }
 </style>

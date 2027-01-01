@@ -18,13 +18,15 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.player.offhand
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import com.mojang.blaze3d.platform.InputConstants
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.KeyEvent
 import net.ccbluex.liquidbounce.event.events.RefreshArrayListEvent
-import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.event.requires
+import net.ccbluex.liquidbounce.features.global.GlobalSettingsTarget
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
@@ -35,24 +37,24 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ScaffoldB
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
 import net.ccbluex.liquidbounce.utils.client.usesViaFabricPlus
+import net.ccbluex.liquidbounce.utils.combat.CustomTargets
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
-import net.ccbluex.liquidbounce.utils.inventory.OffHandSlot
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.inventory.inventoryPlan
 import net.ccbluex.liquidbounce.utils.item.getPotionEffects
 import net.ccbluex.liquidbounce.utils.item.isSword
-import net.minecraft.core.BlockPos
-import net.minecraft.core.Direction
-import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
-import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket
+import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
+import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
+import net.minecraft.core.component.DataComponents
 import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
-import org.lwjgl.glfw.GLFW
 import java.util.function.Predicate
+import kotlin.random.Random
 
 /**
  * Offhand module
@@ -66,11 +68,11 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         "SwitchMode",
         default = if (!usesViaFabricPlus) SwitchMode.SWITCH else SwitchMode.AUTOMATIC
     )
-    private val switchDelay by int("SwitchDelay", 0, 0..500, "ms")
-    private val cycleSlots by key("Cycle", GLFW.GLFW_KEY_H)
+    private val switchDelay by intRange("SwitchDelay", 0..0, 0..500, "ms")
+    private val cycleSlots by key("Cycle", InputConstants.KEY_H)
 
-    private object Gapple : ToggleableConfigurable(this, "Gapple", true) {
-        object WhileHoldingSword : ToggleableConfigurable(this, "WhileHoldingSword", true) {
+    private object Gapple : ToggleableValueGroup(this, "Gapple", true) {
+        object WhileHoldingSword : ToggleableValueGroup(this, "WhileHoldingSword", true) {
             val onlyWhileKa by boolean("OnlyWhileKillAura", true)
         }
 
@@ -81,19 +83,19 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         }
     }
 
-    private object Crystal : ToggleableConfigurable(this, "Crystal", true) {
+    private object Crystal : ToggleableValueGroup(this, "Crystal", true) {
         val onlyWhileCa by boolean("OnlyWhileCrystalAura", false)
         val whenNoTotems by boolean("WhenNoTotems", true)
         val crystalBind by key("CrystalBind")
     }
 
-    private object Strength : ToggleableConfigurable(this, "StrengthPotion", false) {
+    private object Strength : ToggleableValueGroup(this, "StrengthPotion", false) {
         val onlyWhileHoldingSword by boolean("OnlyWhileHoldingSword", true)
         val onlyWhileKa by boolean("OnlyWhileKillAura", true)
         val strengthBind by key("StrengthBind")
     }
 
-    private object Block : ToggleableConfigurable(this, "Block", false) {
+    private object Block : ToggleableValueGroup(this, "Block", false) {
         val whileScaffold by boolean("WhileScaffold", true)
         val whileEagle by boolean("WhileEagle", true)
     }
@@ -108,14 +110,21 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         )
     }
 
+    internal val customTargets = tree(CustomTargets(this, GlobalSettingsTarget.combat))
+
     private val INVENTORY_MAIN_PRIORITY = Slots.Inventory + Slots.Hotbar
     private val INVENTORY_HOTBAR_PRIORITY = Slots.Hotbar + Slots.Inventory
     private val chronometer = Chronometer()
+
+    /**
+     * Where in the delay range the delay until the next switch lies.
+     */
+    private var delayRoll = 0f
     private var activeMode: Mode = Mode.NONE
     private var lastMode: Mode? = null
     private var lastTagMode: Mode = Mode.NONE
     private var staticMode = Mode.NONE
-    private var last: Pair<Item, ItemSlot>? = null
+    private var last: LastSwitch? = null
 
     override val tag: String
         get() = activeMode.modeName
@@ -131,7 +140,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
 
     @Suppress("unused")
     val keyHandler = handler<KeyEvent> {
-        if (it.action != GLFW.GLFW_PRESS) {
+        if (it.action != InputConstants.PRESS) {
             return@handler
         }
 
@@ -164,11 +173,9 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
     }
 
     @Suppress("unused")
-    private val autoTotemHandler = handler<ScheduleInventoryActionEvent>(priority = 100) {
-        activeMode = Mode.entries.firstOrNull(Mode::shouldEquip) ?: staticMode
-        if (activeMode == Mode.NONE && Totem.Health.switchBack && lastMode == Mode.TOTEM) {
-            activeMode = Mode.BACK
-        }
+    private val equip = inventoryPlan(inventoryConstraints) {
+        val mode = wantedMode()
+        activeMode = mode
 
         if (activeMode != lastTagMode) {
             EventManager.callEvent(RefreshArrayListEvent)
@@ -182,69 +189,80 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
 
             Totem.switchBackStarted = true
             if (!Totem.switchBack.hasElapsed(Totem.switchBackDelay.toLong())) {
-                return@handler
+                return@inventoryPlan
             }
         }
 
         Totem.switchBackStarted = false
 
-        if (!chronometer.hasElapsed(activeMode.getDelay().toLong())) {
-            return@handler
+        if (!chronometer.hasElapsed(delayOf(activeMode))) {
+            return@inventoryPlan
         }
 
-        val slot = activeMode.getSlot() ?: return@handler
-        lastMode = activeMode
+        val slot = mode.getSlot() ?: return@inventoryPlan
 
         // the item is already located in Off-hand slot
-        if (slot == OffHandSlot) {
-            return@handler
+        if (slot == HotbarItemSlot.OFFHAND) {
+            lastMode = mode
+            return@inventoryPlan
         }
 
-        if (Totem.Health.switchBack) {
-            last = slot.itemStack.item to slot
-        }
-
+        val stack = slot.itemStack.copy()
         val actions = switchMode.performSwitch(slot)
-        if (actions.isEmpty()) {
-            chronometer.reset()
-            return@handler
+        if (actions.isNotEmpty() && (mode != Mode.TOTEM || !Totem.send(actions))) {
+            // Once the switch took the item out of its slot, the run has to get to the end
+            requires { wantedMode() == mode || !ItemStack.matches(slot.itemStack, stack) }
+            perform(actions)
         }
 
-        if (activeMode != Mode.TOTEM || !Totem.send(actions)) {
-            it.schedule(inventoryConstraints, actions)
+        lastMode = mode
+        if (Totem.Health.switchBack) {
+            last = LastSwitch(stack.item, slot)
         }
+        resetDelay()
+    }
 
+    private fun wantedMode(): Mode {
+        val mode = Mode.entries.firstOrNull(Mode::shouldEquip) ?: staticMode
+        return if (mode == Mode.NONE && Totem.Health.switchBack && lastMode == Mode.TOTEM) Mode.BACK else mode
+    }
+
+    private fun delayOf(mode: Mode): Long {
+        val range = mode.getDelay()
+        val delay = range.first + (range.last - range.first) * delayRoll
+        val factor = if (mode == Mode.TOTEM) Totem.Urgency.delayFactor() else 1f
+        return (delay * factor).toLong()
+    }
+
+    private fun resetDelay() {
         chronometer.reset()
+        delayRoll = Random.nextFloat()
     }
 
     private fun performSwitch(from: ItemSlot, smart: Boolean): List<InventoryAction.Click> {
         return if (smart && from is HotbarItemSlot) {
             val selectedSlot = player.inventory.selectedSlot
-            val targetSlot = from.hotbarSlot
+            val targetSlot = from.inventorySlot
             if (selectedSlot != targetSlot) {
-                network.send(ServerboundSetCarriedItemPacket(targetSlot))
+                network.sendHeldItemChange(targetSlot)
             }
-            network.send(
-                ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND,
-                    BlockPos.ZERO,
-                    Direction.DOWN
-                )
-            )
+            network.sendSwapItemWithOffhand()
             if (selectedSlot != targetSlot) {
-                network.send(ServerboundSetCarriedItemPacket(selectedSlot))
+                network.sendHeldItemChange(selectedSlot)
             }
             emptyList()
         } else {
             buildList(3) {
                 this += InventoryAction.Click.performPickup(slot = from)
-                this += InventoryAction.Click.performPickup(slot = OffHandSlot)
-                if (!OffHandSlot.itemStack.isEmpty) {
+                this += InventoryAction.Click.performPickup(slot = HotbarItemSlot.OFFHAND)
+                if (!player.offhandItem.isEmpty) {
                     this += InventoryAction.Click.performPickup(slot = from)
                 }
             }
         }
     }
+
+    private data class LastSwitch(val item: Item, val slot: ItemSlot)
 
     fun isOperating() = running && activeMode != Mode.NONE
 
@@ -253,7 +271,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         private val item: Predicate<ItemStack>? = null,
         private val fallBackItem: Predicate<ItemStack>? = null,
     ) {
-        TOTEM("Totem", Items.TOTEM_OF_UNDYING) {
+        TOTEM("Totem", Predicate { it.has(DataComponents.DEATH_PROTECTION) }) {
             override fun shouldEquip() = Totem.shouldEquip()
 
             override fun getDelay() = Totem.switchDelay
@@ -315,7 +333,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         BACK("Back") {
             override fun getSlot(): ItemSlot? {
                 return last?.let {
-                    if (it.first == it.second.itemStack.item) it.second else null
+                    if (it.item == it.slot.itemStack.item) it.slot else null
                 }
             }
         },
@@ -359,7 +377,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
             }
 
             if (item.test(player.offhandItem)) {
-                return OffHandSlot
+                return HotbarItemSlot.OFFHAND
             }
 
             val slots = if (getPrioritizedInventoryPart() == 0) {
@@ -368,13 +386,13 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
                 INVENTORY_HOTBAR_PRIORITY
             }
 
-            var itemSlot = slots.findSlot(item::test)
+            var itemSlot = slots.findSlot(item)
             if (itemSlot == null && fallBackItem != null) {
                 if (fallBackItem.test(player.offhandItem)) {
-                    return OffHandSlot
+                    return HotbarItemSlot.OFFHAND
                 }
 
-                itemSlot = slots.findSlot(fallBackItem::test)
+                itemSlot = slots.findSlot(fallBackItem)
             }
 
             return itemSlot
@@ -382,9 +400,9 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
     }
 
     @Suppress("unused")
-    private enum class SwitchMode(override val choiceName: String) : NamedChoice {
+    private enum class SwitchMode(override val tag: String) : Tagged {
         /**
-         * Pickup, but it performs a SWAP_ITEM_WITH_OFFHAND action whenever possible to possible send fewer packets.
+         * Pickup, but it performs a SWAP_ITEM_WITH_OFFHAND action whenever possible to send fewer packets.
          * Works on all versions.
          *
          * It's not the default because some servers kick you when you perform a SWAP_ITEM_WITH_OFFHAND action
@@ -402,7 +420,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
             override fun performSwitch(from: ItemSlot) = listOf(
                 InventoryAction.Click.performSwap(
                     from = from,
-                    to = OffHandSlot
+                    to = HotbarItemSlot.OFFHAND
                 )
             )
         },

@@ -18,7 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 
@@ -28,23 +28,22 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
  * Automatically adjusts breaking speed when in negatively affecting situations.
  */
 object ModuleNoSlowBreak : ClientModule("NoSlowBreak", ModuleCategories.WORLD) {
-    @Suppress("ObjectPropertyNaming")
-    private val `when` by multiEnumChoice("When",
+    private val conditions by multiEnumChoice("When",
         When.MINING_FATIGUE,
         When.ON_AIR
     )
 
     @JvmStatic
-    val miningFatigue get() = running && When.MINING_FATIGUE in `when`
+    val miningFatigue get() = running && When.MINING_FATIGUE in conditions
 
     @JvmStatic
-    val onAir get() = running && When.ON_AIR in `when`
+    val onAir get() = running && When.ON_AIR in conditions
 
     @JvmStatic
-    val water get() = running && When.UNDERWATER in `when`
+    val water get() = running && When.UNDERWATER in conditions
 
     @Suppress("unused")
-    private enum class When(override val choiceName: String) : NamedChoice {
+    private enum class When(override val tag: String) : Tagged {
         MINING_FATIGUE("MiningFatigue"),
         ON_AIR("OnAir"),
         UNDERWATER("Underwater");

@@ -20,25 +20,26 @@ package net.ccbluex.liquidbounce.utils.movement
 
 import net.ccbluex.fastutil.mapToArray
 import net.ccbluex.fastutil.objectHashSetOf
+import net.ccbluex.liquidbounce.features.addon.AddonApi
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
-import net.ccbluex.liquidbounce.utils.client.toDegrees
-import net.ccbluex.liquidbounce.utils.client.toRadians
+import net.ccbluex.liquidbounce.utils.entity.effectLevel
+import net.ccbluex.liquidbounce.utils.math.yaw
 import net.ccbluex.liquidbounce.utils.math.copy
+import net.ccbluex.liquidbounce.utils.math.fma
 import net.ccbluex.liquidbounce.utils.math.iterator
 import net.ccbluex.liquidbounce.utils.math.minus
-import net.ccbluex.liquidbounce.utils.math.plus
 import net.ccbluex.liquidbounce.utils.math.rangeTo
-import net.ccbluex.liquidbounce.utils.math.times
 import net.minecraft.client.player.LocalPlayer
 import net.minecraft.core.BlockPos
 import net.minecraft.util.Mth
+import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.entity.Pose
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
-import kotlin.math.atan2
-
+import kotlin.math.roundToInt
 
 /**
  * Returns the yaw difference the position is from the player position
@@ -49,11 +50,10 @@ fun getDegreesRelativeToView(
     positionRelativeToPlayer: Vec3,
     yaw: Float = RotationManager.currentRotation?.yaw ?: player.yRot,
 ): Float {
-    val optimalYaw =
-        atan2(-positionRelativeToPlayer.x, positionRelativeToPlayer.z).toFloat()
-    val currentYaw = Mth.wrapDegrees(yaw).toRadians()
+    val optimalYaw = positionRelativeToPlayer.yaw
+    val currentYaw = Mth.wrapDegrees(yaw)
 
-    return Mth.wrapDegrees((optimalYaw - currentYaw).toDegrees())
+    return Mth.wrapDegrees(optimalYaw - currentYaw)
 }
 
 fun getDirectionalInputForDegrees(
@@ -66,19 +66,48 @@ fun getDirectionalInputForDegrees(
     var left = directionalInput.left
     var right = directionalInput.right
 
-    if (dgs in -90.0F + deadAngle..90.0F - deadAngle) {
+    if (dgs > -90.0F + deadAngle && dgs < 90.0F - deadAngle) {
         forwards = true
-    } else if (dgs < -90.0 - deadAngle || dgs > 90.0 + deadAngle) {
+    } else if (dgs < -90.0F - deadAngle || dgs > 90.0F + deadAngle) {
         backwards = true
     }
 
-    if (dgs in 0.0F + deadAngle..180.0F - deadAngle) {
+    if (dgs > 0.0F + deadAngle && dgs < 180.0F - deadAngle) {
         right = true
-    } else if (dgs in -180.0F + deadAngle..0.0F - deadAngle) {
+    } else if (dgs > -180.0F + deadAngle && dgs < 0.0F - deadAngle) {
         left = true
     }
 
     return DirectionalInput(forwards, backwards, left, right)
+}
+
+/** The yaw the movement keys act relative to: the rotation under strict movement correction, else the view. */
+fun inputFrameYaw(): Float {
+    val strict = RotationManager.activeRotationTarget?.movementCorrection == MovementCorrection.STRICT
+    return if (strict && RotationManager.currentRotation != null) RotationManager.movementYaw else player.yRot
+}
+
+/** Keys that move [forward] and [strafe] relative to [RotationManager.movementYaw]. */
+fun getDirectionalInputForMovementYaw(forward: Int, strafe: Int, frameYaw: Float): DirectionalInput {
+    val rotation = RotationManager.currentRotation
+    if (rotation == null || RotationManager.activeRotationTarget?.movementCorrection != MovementCorrection.SILENT) {
+        return DirectionalInput(forward.toFloat(), strafe.toFloat())
+    }
+
+    // Silent correction reads the keys relative to the camera at frameYaw and turns them onto the rotation.
+    val delta = (frameYaw - rotation.yaw) * Mth.DEG_TO_RAD
+    val cos = Mth.cos(delta.toDouble())
+    val sin = Mth.sin(delta.toDouble())
+    for (z in -1..1) {
+        for (x in -1..1) {
+            val turnedX = (x * cos - z * sin).roundToInt()
+            val turnedZ = (z * cos + x * sin).roundToInt()
+            if (turnedX == strafe && turnedZ == forward) {
+                return DirectionalInput(z.toFloat(), x.toFloat())
+            }
+        }
+    }
+    return DirectionalInput(forward.toFloat(), strafe.toFloat())
 }
 
 fun findEdgeCollision(
@@ -86,13 +115,17 @@ fun findEdgeCollision(
     to: Vec3,
     allowedDropDown: Float = 0.5F,
 ): Vec3? {
+    val lineVec = to - from
+    if (lineVec.lengthSqr() <= 1.0E-12) {
+        return null
+    }
+
     val boundingBoxes = collectCollisionBoundingBoxes(from, to, allowedDropDown)
 
     var currentFrom = from
 
-    val lineVec = to - from
-    val extendedFrom = from - lineVec * 1000.0
-    val extendedTo = to + lineVec * 1000.0
+    val extendedFrom = from.fma(-1000.0, lineVec)
+    val extendedTo = to.fma(1000.0, lineVec)
 
     val cache = objectHashSetOf<AABB>()
     while (true) {
@@ -113,7 +146,9 @@ fun findEdgeCollision(
                 val res = it.clip(extendedTo, extendedFrom)
 
                 // This ray-cast should never fail.
-                res.orElseThrow { IllegalArgumentException("Raycast failed. This should be impossible.") }
+                requireNotNull(res.orElse(null)) {
+                    "Raycast failed. This should be impossible. AABB=$it from=$from to=$to"
+                }
             }.minBy { it.distanceToSqr(to) }
 
         boundingBoxes.removeAll(boxesContainingFrom)
@@ -147,8 +182,8 @@ private fun collectCollisionBoundingBoxes(
         )
 
     val lineVec = to.subtract(from)
-    val extendedFrom = from - lineVec * 1000.0
-    val extendedTo = to + lineVec * 1000.0
+    val extendedFrom = from.fma(-1000.0, lineVec)
+    val extendedTo = to.fma(1000.0, lineVec)
 
     val foundBoxes = ArrayList<AABB>()
 
@@ -159,19 +194,19 @@ private fun collectCollisionBoundingBoxes(
 
         val collisionShape = state.getCollisionShape(world, pos)
 
-        for (boundingBox in collisionShape.toAabbs()) {
+        collisionShape.forAllBoxes { minX, minY, minZ, maxX, maxY, maxZ ->
             val adjustedBox =
                 AABB(
-                    boundingBox.minX - 0.3,
-                    boundingBox.minY - 1.0,
-                    boundingBox.minZ - 0.3,
-                    boundingBox.maxX + 0.3,
-                    boundingBox.maxY + allowedDropDown + 0.05,
-                    boundingBox.maxZ + 0.3,
+                    minX - 0.3,
+                    minY - 1.0,
+                    minZ - 0.3,
+                    maxX + 0.3,
+                    maxY + allowedDropDown + 0.05,
+                    maxZ + 0.3,
                 ).move(pos)
 
             if (adjustedBox.clip(extendedFrom, extendedTo).isEmpty) {
-                continue
+                return@forAllBoxes
             }
 
             foundBoxes.add(adjustedBox)
@@ -181,6 +216,23 @@ private fun collectCollisionBoundingBoxes(
     return foundBoxes
 }
 
+inline fun LocalPlayer.setDeltaMovement(block: (Vec3) -> Vec3) {
+    this.deltaMovement = block(this.deltaMovement)
+}
+
+@AddonApi
 fun LocalPlayer.stopXZVelocity() {
     this.deltaMovement = this.deltaMovement.copy(x = 0.0, z = 0.0)
+}
+
+/**
+ * NoCheatPlus' allowed sprint distance per move, scaled by the Speed and Slowness effects.
+ *
+ * @see <a href="https://github.com/CCBlueX/LiquidBounce/blob/03bc91a3c34031d1ea7400ef3b67c00adf6a4c6e/src/main/java/net/ccbluex/liquidbounce/features/module/modules/movement/speedmodes/ncp/NCPBHop.kt#L119-L126">LiquidBounce Legacy NCPBHop baseMoveSpeed</a>
+ */
+@Suppress("MaxLineLength")
+fun ncpBaseMoveSpeed(base: Double = 0.2873): Double {
+    val speed = player.effectLevel(MobEffects.SPEED)
+    val slowness = player.effectLevel(MobEffects.SLOWNESS)
+    return base * (1.0 + 0.2 * speed) / (1.0 + 0.2 * slowness)
 }

@@ -19,12 +19,16 @@
 package net.ccbluex.liquidbounce.api.models.auth
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.ccbluex.liquidbounce.api.models.cosmetics.Cosmetic
 import net.ccbluex.liquidbounce.api.models.user.UserInformation
 import net.ccbluex.liquidbounce.api.services.auth.OAuthClient
 import net.ccbluex.liquidbounce.api.services.user.UserApi
 import net.ccbluex.liquidbounce.config.gson.stategies.Exclude
+import net.ccbluex.liquidbounce.features.cosmetic.ClientAccountManager
+import net.ccbluex.liquidbounce.utils.client.env
 import java.util.UUID
 
 
@@ -39,6 +43,9 @@ data class ClientAccount(
     @Exclude
     var cosmetics: Set<Cosmetic>? = null
 ) {
+    @Transient
+    private val renewing = Mutex()
+
     suspend fun takeSession(): OAuthSession = session?.takeIf { !it.accessToken.isExpired() } ?: run {
         renew()
         session ?: error("No session")
@@ -48,8 +55,13 @@ data class ClientAccount(
         userInformation = UserApi.getUserInformation(takeSession())
     }
 
-    suspend fun updateCosmetics(): Unit = withContext(Dispatchers.IO) {
-        cosmetics = UserApi.getCosmetics(takeSession())
+    /**
+     * Stored cosmetics show while they are enabled and the account holds the permission to wear them.
+     */
+    suspend fun updateCosmetics() {
+        updateInfo()
+        cosmetics = userInformation?.takeIf { "cosmetics" in it.permissions }?.cosmetics.orEmpty()
+            .filterTo(hashSetOf()) { it.enabled != false }
     }
 
     suspend fun transferTemporaryOwnership(uuid: UUID): Unit = withContext(Dispatchers.IO) {
@@ -57,11 +69,42 @@ data class ClientAccount(
     }
 
     suspend fun renew() = withContext(Dispatchers.IO) {
-        session = OAuthClient.renewToken(session ?: error("No session"))
+        val spent = session ?: error("No session")
+        renewing.withLock {
+            if (session === spent) {
+                session = OAuthClient.renewToken(spent)
+                ClientAccountManager.saveToDisk()
+            }
+        }
     }
 
     companion object {
         @JvmField
         val EMPTY_ACCOUNT = ClientAccount(null, null, null)
+        @JvmField
+        val ENV_ACCOUNT = fromEnv()
+
+        private fun fromEnv(): ClientAccount? {
+            val accessToken = env(
+                "LB_ACCOUNT_ACCESS_TOKEN",
+                "net.ccbluex.liquidbounce.account.accessToken"
+            ) ?: return null
+            val accessTokenExpiresAt = env(
+                "LB_ACCOUNT_ACCESS_TOKEN_EXPIRES_AT",
+                "net.ccbluex.liquidbounce.account.accessTokenExpiresAt"
+            )?.toLongOrNull() ?: return null
+            val refreshToken = env(
+                "LB_ACCOUNT_REFRESH_TOKEN",
+                "net.ccbluex.liquidbounce.account.refreshToken"
+            ) ?: return null
+
+            return ClientAccount(
+                session = OAuthSession(
+                    accessToken = ExpiryValue(accessToken, accessTokenExpiresAt),
+                    refreshToken = refreshToken
+                )
+            )
+        }
+
     }
 }

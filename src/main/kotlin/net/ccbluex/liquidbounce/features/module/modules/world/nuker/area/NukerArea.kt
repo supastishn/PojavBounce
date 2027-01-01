@@ -19,22 +19,23 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.world.nuker.area
 
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.features.module.modules.world.nuker.ModuleNuker
 import net.ccbluex.liquidbounce.features.module.modules.world.nuker.ModuleNuker.areaMode
 import net.ccbluex.liquidbounce.utils.block.isNotBreakable
+import net.ccbluex.liquidbounce.utils.math.distanceToSqr
 import net.minecraft.core.BlockPos
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
 
-sealed class NukerArea(name: String) : Choice(name) {
+sealed class NukerArea(name: String) : Mode(name) {
 
-    override val parent: ChoiceConfigurable<*>
+    override val parent: ModeValueGroup<*>
         get() = areaMode
 
-    abstract fun lookupTargets(radius: Float, count: Int? = null): List<Pair<BlockPos, BlockState>>
+    abstract fun lookupTargets(radius: Float, limit: Int? = null): List<Pair<BlockPos, BlockState>>
 
     protected fun isPositionAvailable(
         eyesPos: Vec3,
@@ -52,10 +53,6 @@ sealed class NukerArea(name: String) : Choice(name) {
             return false
         }
 
-        val vec3d = shape.move(pos.x.toDouble(), pos.y.toDouble(), pos.z.toDouble())
-            .closestPointTo(eyesPos)
-            .orElse(null) ?: return false
-
-        return vec3d.distanceToSqr(eyesPos) <= rangeSquared
+        return shape.move(pos).distanceToSqr(eyesPos) <= rangeSquared
     }
 }

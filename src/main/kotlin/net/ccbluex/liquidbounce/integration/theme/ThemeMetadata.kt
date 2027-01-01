@@ -20,18 +20,27 @@
 package net.ccbluex.liquidbounce.integration.theme
 
 import com.google.gson.JsonObject
+import net.ccbluex.liquidbounce.integration.screen.ScreenTweak
 
+@JvmRecord
 data class ThemeMetadata(
     val id: String,
     val name: String,
     val version: String,
     val authors: List<String>,
+    val colors: Map<String, String>?,
     val screens: List<String>,
     val overlays: List<String>,
     val components: List<String>,
     val fonts: List<String>,
     val backgrounds: List<Background>,
-    val values: List<JsonObject>? = null
+    val values: List<JsonObject>? = null,
+    /** Name of the loaded font face the client draws its own text with, such as `Inter Medium`. */
+    val nativeFont: String? = null,
+    /** Names of the sounds the theme ships as `sounds/<name>.ogg`, played through [ThemeSounds]. */
+    val sounds: List<String>? = null,
+    /** Tweaks to the Minecraft screens the theme overlays, such as hiding the title screen logo. */
+    val screenTweaks: List<ScreenTweak>? = null,
 ) {
     @Suppress("RedundantRequireNotNullCall")
     fun checkNotNull() {
@@ -47,7 +56,8 @@ data class ThemeMetadata(
     }
 }
 
+@JvmRecord
 data class Background(
     val name: String,
-    val types: List<String>
+    val types: Set<String>
 )

@@ -20,35 +20,35 @@
 package net.ccbluex.liquidbounce.features.command.commands.client
 
 import com.google.gson.GsonBuilder
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
+import com.mojang.brigadier.CommandDispatcher
 import net.ccbluex.liquidbounce.LiquidBounce
-import net.ccbluex.liquidbounce.api.core.HttpClient
-import net.ccbluex.liquidbounce.api.core.HttpMethod
-import net.ccbluex.liquidbounce.api.core.asForm
-import net.ccbluex.liquidbounce.api.core.parse
-import net.ccbluex.liquidbounce.config.AutoConfig.serializeAutoConfig
+import net.ccbluex.liquidbounce.api.thirdparty.LogsApi
+import net.ccbluex.liquidbounce.config.ConfigSystem
+import net.ccbluex.liquidbounce.config.autoconfig.AutoConfig.serializeAutoConfig
 import net.ccbluex.liquidbounce.config.gson.publicGson
 import net.ccbluex.liquidbounce.config.gson.serializer.minecraft.accountType
-import net.ccbluex.liquidbounce.features.command.Command
-import net.ccbluex.liquidbounce.features.command.CommandExecutor.suspendHandler
-import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
+import net.ccbluex.liquidbounce.config.gson.util.mapToJsonArray
+import net.ccbluex.liquidbounce.config.gson.util.toJsonArray
+import net.ccbluex.liquidbounce.features.command.CommandRegistrar
+import net.ccbluex.liquidbounce.features.command.brigadier.ClientCommandSource
+import net.ccbluex.liquidbounce.features.command.brigadier.register
+import net.ccbluex.liquidbounce.features.global.GlobalSettingsTarget
 import net.ccbluex.liquidbounce.features.module.ModuleManager
-import net.ccbluex.liquidbounce.features.module.modules.client.ModuleTargets
 import net.ccbluex.liquidbounce.lang.LanguageManager
-import net.ccbluex.liquidbounce.script.ScriptManager
+import net.ccbluex.liquidbounce.features.addon.AddonManager
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.ccbluex.liquidbounce.utils.client.onClick
 import net.ccbluex.liquidbounce.utils.client.usesViaFabricPlus
+import net.ccbluex.liquidbounce.utils.text.asPlainText
+import net.ccbluex.liquidbounce.utils.text.plus
 import net.minecraft.ChatFormatting
 import net.minecraft.SharedConstants
 import net.minecraft.network.chat.ClickEvent
-import net.minecraft.network.chat.Component
-import net.minecraft.network.chat.TextColor
+import net.minecraft.network.chat.Style
+import okio.Buffer
 import java.net.URI
-import java.util.EnumSet
 
 /**
  * Debug Command to collect information about the client
@@ -56,46 +56,56 @@ import java.util.EnumSet
  * with their issues.
  *
  * This command will create a JSON file with all the information
- * and send it to the CCBlueX Paste API.
+ * and upload it together with the latest log to logs.liquidbounce.net.
  */
-object CommandDebug : Command.Factory {
+object CommandDebug : CommandRegistrar {
 
     private val gson = GsonBuilder()
         .setPrettyPrinting()
         .create()
 
-    override fun createCommand() = CommandBuilder.begin("debug")
-        .suspendHandler {
-            chat("§7Collecting debug information...")
+    override fun register(dispatcher: CommandDispatcher<ClientCommandSource>) {
+        dispatcher.register("debug") {
+            execSuspend {
+                chat("Collecting debug information...".asPlainText(ChatFormatting.GRAY))
 
-            val buffer = okio.Buffer()
+                val buffer = Buffer()
 
-            serializeAutoConfig(buffer.outputStream().writer())
-            val autoConfig = buffer.readUtf8()
-            val autoConfigPaste = uploadToPaste(autoConfig)
-            buffer.clear()
+                buffer.outputStream().writer().use {
+                    serializeAutoConfig(it)
+                }
+                val autoConfig = buffer.readUtf8()
+                val autoConfigPaste = LogsApi.upload(autoConfig)
+                buffer.clear()
 
-            val debugJson = createDebugJson(autoConfigPaste)
-            gson.toJson(debugJson, buffer.outputStream().writer())
-            val content = buffer.readUtf8()
-            val paste = uploadToPaste(content)
-            buffer.clear()
+                val logPaste = LogsApi.readLatestLog()?.let { LogsApi.upload(it) }
 
-            chat(
-                Component.literal("Debug information has been uploaded to: ").withStyle { style ->
-                    style.withColor(TextColor.fromLegacyFormat(ChatFormatting.GREEN))
-                }.append(
-                    Component.literal(paste)
-                        .withStyle(ChatFormatting.YELLOW)
-                        .onClick(ClickEvent.OpenUrl(URI(paste)))
+                val debugJson = createDebugJson(autoConfigPaste, logPaste)
+                buffer.outputStream().writer().use {
+                    gson.toJson(debugJson, it)
+                }
+                val paste = LogsApi.upload(buffer.readUtf8())
+                buffer.clear()
+
+                chat(
+                    "Debug information has been uploaded to: ".asPlainText(ChatFormatting.GREEN),
+                    paste.asPlainText(Style.EMPTY + ChatFormatting.YELLOW + ClickEvent.OpenUrl(URI(paste))),
                 )
-            )
+
+                if (logPaste != null) {
+                    chat(
+                        "Latest log has been uploaded to: ".asPlainText(ChatFormatting.GREEN),
+                        logPaste.asPlainText(Style.EMPTY + ChatFormatting.YELLOW + ClickEvent.OpenUrl(URI(logPaste))),
+                    )
+                }
+            }
         }
-        .build()
+    }
 
     @Suppress("LongMethod")
     private fun createDebugJson(
-        autoConfigPaste: String
+        autoConfigPaste: String,
+        logPaste: String?
     ) = JsonObject().apply {
         add("client", JsonObject().apply {
             addProperty("name", LiquidBounce.CLIENT_NAME)
@@ -136,7 +146,7 @@ object CommandDebug : Command.Factory {
 
         add("language", JsonObject().apply {
             addProperty("language", mc.languageManager.selected)
-            addProperty("clientLanguage", LanguageManager.languageIdentifier)
+            addProperty("clientLanguage", LanguageManager.clientLanguage.tag)
         })
 
         add("server", JsonObject().apply {
@@ -148,35 +158,24 @@ object CommandDebug : Command.Factory {
         })
 
         addProperty("config", autoConfigPaste)
+        addProperty("log", logPaste)
 
-        add("activeModules", JsonArray().apply {
-            ModuleManager.filter { it.running }.forEach { module ->
-                add(JsonPrimitive(module.name))
+        add("activeModules", ModuleManager.filter { it.running }.mapToJsonArray { module ->
+            JsonPrimitive(module.name)
+        })
+
+        add("addons", AddonManager.addons.mapToJsonArray { addon ->
+            JsonObject().apply {
+                addProperty("id", addon.id)
+                addProperty("name", addon.displayName)
+                addProperty("version", addon.version)
+                add("authors", addon.authors.toJsonArray())
+                addProperty("state", addon.state.name)
+                addProperty("modules", addon.registeredModules.size)
             }
         })
 
-        add("scripts", JsonArray().apply {
-            ScriptManager.scripts.forEach { script ->
-                add(JsonObject().apply {
-                    addProperty("name", script.scriptName)
-                    addProperty("version", script.scriptVersion)
-                    addProperty("author", script.scriptAuthors.joinToString(", "))
-                    addProperty("path", script.file.path)
-                })
-            }
-        })
-
-        add("enemies", publicGson.toJsonTree(ModuleTargets.combat, EnumSet::class.javaObjectType))
-    }
-
-    /**
-     * Uploads the given content to the CCBlueX Paste API
-     * and returns the URL of the paste.
-     */
-    private suspend fun uploadToPaste(content: String): String {
-        val form = "content=$content"
-        return HttpClient.request("https://paste.ccbluex.net/api.php", HttpMethod.POST, body = form.asForm())
-                .parse<String>()
+        add("enemies", ConfigSystem.serializeValueGroup(GlobalSettingsTarget.combat, publicGson))
     }
 
 }

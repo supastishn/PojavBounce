@@ -18,18 +18,24 @@
  */
 package net.ccbluex.liquidbounce.integration.ui.proxymanager
 
+import kotlinx.coroutines.launch
+import net.ccbluex.liquidbounce.api.core.ioScope
+import net.ccbluex.liquidbounce.config.ConfigSystem
+import net.ccbluex.liquidbounce.event.EventListener
+import net.ccbluex.liquidbounce.event.events.ProxyCheckResultEvent
 import net.ccbluex.liquidbounce.features.misc.proxy.Proxy
 import net.ccbluex.liquidbounce.features.misc.proxy.ProxyManager
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.utils.client.asPlainText
-import net.ccbluex.liquidbounce.utils.client.asText
+import net.ccbluex.liquidbounce.utils.text.asPlainText
+import net.ccbluex.liquidbounce.utils.text.asText
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.minecraft.client.gui.GuiGraphics
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.util.ARGB
 
 /**
@@ -52,7 +58,9 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
     private var statusMessage = ""
     private var statusColor = COLOR_WHITE
 
-    companion object {
+    private var pendingCheck: AutoCloseable? = null
+
+    private companion object : EventListener {
         private const val PROXY_ROW_HEIGHT = 28
         private const val LIST_TOP = 50
         private const val LIST_PADDING = 20
@@ -66,19 +74,48 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
         private val COLOR_PURPLE = Color4b(200, 150, 255, 255)
     }
 
+    override fun removed() {
+        pendingCheck?.close()
+        pendingCheck = null
+        super.removed()
+    }
+
+    private fun validateProxy(proxy: Proxy, input: String) {
+        if (pendingCheck != null) return
+        statusMessage = "Validating proxy..."
+        statusColor = COLOR_YELLOW
+        pendingCheck = on(ProxyCheckResultEvent::class.java) { result ->
+            if (result.proxy === proxy) {
+                mc.execute {
+                    pendingCheck?.close()
+                    pendingCheck = null
+                    if (result.error == null) {
+                        if (proxyField?.value == input) proxyField?.value = ""
+                        statusMessage = "Proxy saved"
+                        statusColor = COLOR_GREEN
+                    } else {
+                        statusMessage = "Proxy validation failed"
+                        statusColor = COLOR_RED
+                    }
+                }
+            }
+        }
+        ioScope.launch { ProxyManager.validateProxy(proxy) }
+    }
+
     override fun init() {
         super.init()
 
-        val buttonWidth = 80
+        val spacing = 5
+        val buttonWidth = minOf(80, (width - 20 - spacing * 4) / 5)
         val buttonHeight = 20
         val buttonY = height - 30
-        val spacing = 5
 
         // Proxy field for adding new proxies
         proxyField = EditBox(font, width / 2 - 150, height - 60, 300, 20, "Proxy".asPlainText())
         proxyField!!.setMaxLength(200)
         proxyField!!.setHint("host:port or user:pass@host:port".asPlainText())
-        addWidget(proxyField!!)
+        addRenderableWidget(proxyField!!)
 
         // Calculate button positions
         val totalWidth = buttonWidth * 5 + spacing * 4
@@ -91,10 +128,7 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
                 if (proxyString.isNotEmpty()) {
                     try {
                         val proxy = Proxy.parse(proxyString)
-                        ProxyManager.validateProxy(proxy)
-                        proxyField?.value = ""
-                        statusMessage = "Adding proxy (validating)..."
-                        statusColor = COLOR_YELLOW
+                        validateProxy(proxy, proxyString)
                     } catch (e: Exception) {
                         statusMessage = "Invalid proxy format!"
                         statusColor = COLOR_RED
@@ -140,6 +174,8 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
                     ProxyManager.proxies.remove(proxy)
                     if (ProxyManager.proxy == proxy) {
                         ProxyManager.proxy = Proxy.NONE
+                    } else {
+                        ConfigSystem.store(ProxyManager)
                     }
                     statusMessage = "Proxy removed"
                     statusColor = COLOR_GREEN
@@ -160,7 +196,7 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
         )
     }
 
-    override fun render(context: GuiGraphics, mouseX: Int, mouseY: Int, delta: Float) {
+    override fun extractRenderState(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
         // Background
         context.fill(0, 0, width, height, ARGB.color(200, 20, 30, 20))
 
@@ -186,12 +222,11 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
         }
 
         // Render proxy field
-        proxyField?.render(context, mouseX, mouseY, delta)
 
-        super.render(context, mouseX, mouseY, delta)
+        super.extractRenderState(context, mouseX, mouseY, delta)
     }
 
-    private fun renderProxyList(context: GuiGraphics, mouseX: Int, mouseY: Int) {
+    private fun renderProxyList(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
         val listX = LIST_PADDING
         val listWidth = width - LIST_PADDING * 2
         val listHeight = height - LIST_TOP - 100
@@ -235,7 +270,7 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
         }
     }
 
-    private fun renderProxyRow(context: GuiGraphics, proxy: Proxy, index: Int, x: Int, y: Int, w: Int, mouseX: Int, mouseY: Int) {
+    private fun renderProxyRow(context: GuiGraphicsExtractor, proxy: Proxy, index: Int, x: Int, y: Int, w: Int, mouseX: Int, mouseY: Int) {
         val isHovered = mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + PROXY_ROW_HEIGHT
         val isSelected = index == selectedIndex
         val isActive = proxy == ProxyManager.proxy
@@ -286,24 +321,15 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
         }
     }
 
-    private fun drawText(context: GuiGraphics, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
-        val processedText = fontRenderer.process(text.asText(), color)
-        with(context) {
-            fontRenderer.draw(processedText) {
-                this.x = x
-                this.y = y
-                this.scale = fontScale
-                this.shadow = shadow
-            }
-        }
+    private fun drawText(context: GuiGraphicsExtractor, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
+        fontRenderer.draw(context, text.asText(), x, y, color = color, shadow = shadow, scale = fontScale)
     }
 
     private fun getTextWidth(text: String): Float {
-        val processedText = fontRenderer.process(text.asText(), COLOR_WHITE)
-        return fontRenderer.getStringWidth(processedText, shadow = true) * fontScale
+        return fontRenderer.getStringWidth(text.asText(), scale = fontScale, shadow = true)
     }
 
-    override fun mouseClicked(click: net.minecraft.client.input.MouseButtonEvent, doubled: Boolean): Boolean {
+    override fun mouseClicked(click: MouseButtonEvent, doubled: Boolean): Boolean {
         val mouseX = click.x.toInt()
         val mouseY = click.y.toInt()
         val listX = LIST_PADDING
@@ -349,7 +375,7 @@ class NativeProxyManagerScreen(private val parent: Screen?) : Screen("Proxy Mana
     }
 
     override fun onClose() {
-        mc.setScreen(parent)
+        mc.gui.setScreen(parent)
     }
 
     override fun isPauseScreen() = true

@@ -19,11 +19,14 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.player.autobuff
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
-import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
+import net.ccbluex.liquidbounce.features.global.GlobalSettingsTarget
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features.Drink
@@ -32,9 +35,12 @@ import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features.Pot
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features.Refill
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features.Soup
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
+import net.ccbluex.liquidbounce.utils.combat.CustomTargets
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
+import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
 
 object ModuleAutoBuff : ClientModule(
     name = "AutoBuff",
@@ -64,7 +70,7 @@ object ModuleAutoBuff : ClientModule(
      *
      * It also allows to customize the delay between each swap.
      */
-    internal object AutoSwap : ToggleableConfigurable(ModuleAutoBuff, "AutoSwap", true) {
+    internal object AutoSwap : ToggleableValueGroup(ModuleAutoBuff, "AutoSwap", true) {
 
         /**
          * How long should we wait after swapping to the item?
@@ -86,11 +92,11 @@ object ModuleAutoBuff : ClientModule(
     /**
      * Rotation Configurable for every feature that depends on rotation change
      */
-    internal object Rotations : RotationsConfigurable(this) {
+    internal object Rotations : RotationsValueGroup(this) {
 
         val rotationTiming by enumChoice("RotationTiming", RotationTimingMode.NORMAL)
 
-        enum class RotationTimingMode(override val choiceName: String) : NamedChoice {
+        enum class RotationTimingMode(override val tag: String) : Tagged {
             NORMAL("Normal"),
             ON_TICK("OnTick"),
             ON_USE("OnUse")
@@ -104,12 +110,41 @@ object ModuleAutoBuff : ClientModule(
 
     internal val combatPauseTime by int("CombatPauseTime", 0, 0..40, "ticks")
     private val notDuringCombat by boolean("NotDuringCombat", false)
+    private val ignoreOpenInventory by boolean("IgnoreOpenInventory", false)
+    internal val customTargets = tree(CustomTargets(this, GlobalSettingsTarget.combat))
+
+    internal val isInventoryBlocking: Boolean
+        get() = !ignoreOpenInventory && InventoryManager.isInventoryOpen
 
     internal val activeFeatures
         get() = features.filter { it.enabled }
 
+    /** Ticks before the next buff may start, the waits after the last one's use. */
+    internal var ticksUntilNextBuff = 0
+        private set
+
+    internal val buffMutex = Mutex()
+
+    /**
+     * Holds off the next buff for [ticks] more, so waits after a use outlive the run that used it.
+     */
+    internal fun waitBeforeNextBuff(ticks: Int) {
+        ticksUntilNextBuff += ticks
+    }
+
+    @Suppress("unused")
+    private val cooldownHandler = handler<GameTickEvent>(priority = FIRST_PRIORITY) {
+        if (ticksUntilNextBuff > 0) {
+            ticksUntilNextBuff--
+        }
+    }
+
     @Suppress("unused")
     private val tickHandler = tickHandler {
+        if (ticksUntilNextBuff > 0 || buffMutex.isLocked) {
+            return@tickHandler
+        }
+
         if (notDuringCombat && CombatManager.isInCombat) {
             return@tickHandler
         }
@@ -119,23 +154,14 @@ object ModuleAutoBuff : ClientModule(
         }
 
         for (feature in activeFeatures) {
-            with(feature) {
-                if (runIfPossible()) {
-                    return@tickHandler
-                }
+            if (buffMutex.withLock { feature.runIfPossible() }) {
+                return@tickHandler
             }
         }
     }
 
-    @Suppress("unused")
-    private val refiller = handler<ScheduleInventoryActionEvent> {
-        // If no feature was run, we should run refill
-        if (Refill.enabled) {
-            Refill.execute(it)
-        }
-    }
-
     override fun onDisabled() {
+        ticksUntilNextBuff = 0
         SilentHotbar.resetSlot(ModuleAutoBuff)
         super.onDisabled()
     }

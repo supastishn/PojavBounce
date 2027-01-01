@@ -25,23 +25,28 @@ import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.tickUntil
+import net.ccbluex.liquidbounce.features.global.GlobalSettingsTarget
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityAAC442
-import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityBlocksMC
-import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityDexland
-import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityGrim2344
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityBlocksMC20241123
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityDexland20241001
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityGrim2344MC117
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityGrim2371
-import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityHylex
-import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityHypixel
-import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityIntave
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityHylex20241117
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityHypixel20250127
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityIntave20261002
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityJumpReset
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityLag
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityModify
+import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityReduce
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityReversal
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityStrafe
-import net.minecraft.network.protocol.game.ClientboundExplodePacket
+import net.ccbluex.liquidbounce.utils.combat.CustomTargets
+import net.ccbluex.liquidbounce.utils.network.isLocalPlayerVelocity
+import net.minecraft.network.protocol.Packet
+import net.minecraft.network.protocol.game.ClientGamePacketListener
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
-import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket
 
 /**
  * Velocity module
@@ -51,10 +56,6 @@ import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket
 
 object ModuleVelocity : ClientModule("Velocity", ModuleCategories.COMBAT, aliases = listOf("AntiKnockBack")) {
 
-    init {
-        enableLock()
-    }
-
     val modes = choices(
         "Mode", VelocityModify, arrayOf(
             // Generic modes
@@ -62,23 +63,26 @@ object ModuleVelocity : ClientModule("Velocity", ModuleCategories.COMBAT, aliase
             VelocityReversal,
             VelocityStrafe,
             VelocityJumpReset,
+            VelocityLag,
+            VelocityReduce,
 
             // Server modes
-            VelocityHypixel,
-            VelocityDexland,
-            VelocityHylex,
-            VelocityBlocksMC,
+            VelocityHypixel20250127,
+            VelocityDexland20241001,
+            VelocityHylex20241117,
+            VelocityBlocksMC20241123,
 
             // Anti cheat modes
             VelocityGrim2371,
-            VelocityGrim2344,
+            VelocityGrim2344MC117,
             VelocityAAC442,
-            VelocityIntave,
+            VelocityIntave20261002,
         )
     ).apply(::tagBy)
 
     private val delay by intRange("Delay", 0..0, 0..40, "ticks")
     private val pauseOnFlag by int("PauseOnFlag", 0, 0..20, "ticks")
+    internal val customTargets = tree(CustomTargets(this, GlobalSettingsTarget.combat))
 
     internal var pause = 0
 
@@ -97,9 +101,7 @@ object ModuleVelocity : ClientModule("Velocity", ModuleCategories.COMBAT, aliase
             return@sequenceHandler
         }
 
-        if (packet is ClientboundSetEntityMotionPacket && packet.id == player.id
-            || packet is ClientboundExplodePacket
-        ) {
+        if (packet.isLocalPlayerVelocity()) {
             // When delay is above 0, we will delay the velocity update
             if (delay.last > 0) {
                 event.cancelEvent()
@@ -116,7 +118,8 @@ object ModuleVelocity : ClientModule("Velocity", ModuleCategories.COMBAT, aliase
                 EventManager.callEvent(packetEvent)
 
                 if (!packetEvent.isCancelled) {
-                    packet.handle(network)
+                    @Suppress("UNCHECKED_CAST")
+                    (packet as Packet<ClientGamePacketListener>).handle(network)
                 }
             }
         } else if (packet is ClientboundPlayerPositionPacket) {

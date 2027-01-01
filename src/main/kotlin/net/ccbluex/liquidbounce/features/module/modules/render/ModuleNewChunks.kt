@@ -27,13 +27,15 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.render.drawPlane
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
+import net.ccbluex.liquidbounce.render.renderEnvironment
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
+import net.ccbluex.liquidbounce.utils.math.horizontalDistanceToSqr
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket
 import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.ChunkPos.containing
 import net.minecraft.world.phys.Vec3
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -88,7 +90,7 @@ object ModuleNewChunks : ClientModule("NewChunks", ModuleCategories.RENDER) {
                 packet.runUpdates { bp, state ->
                     val fluid = state.fluidState
                     if (!fluid.isEmpty && !fluid.isSource) {
-                        chunks[ChunkPos(bp)] = true
+                        chunks[containing(bp)] = true
                     }
                 }
             }
@@ -96,7 +98,7 @@ object ModuleNewChunks : ClientModule("NewChunks", ModuleCategories.RENDER) {
             is ClientboundBlockUpdatePacket -> {
                 val fluid = packet.blockState.fluidState
                 if (!fluid.isEmpty && !fluid.isSource) {
-                    chunks[ChunkPos(packet.pos)] = true
+                    chunks[containing(packet.pos)] = true
                 }
             }
         }
@@ -111,20 +113,19 @@ object ModuleNewChunks : ClientModule("NewChunks", ModuleCategories.RENDER) {
 
         val drawY = if (autoY) player.y - 100.0 else renderY.toDouble()
 
-        renderEnvironmentForWorld(event.matrixStack) {
-            startBatch()
+        event.renderEnvironment {
             for ((chunk, isNew) in chunks) {
                 val chunkX = chunk.minBlockX
                 val chunkZ = chunk.minBlockZ
 
-                if (player.distanceToSqr(chunkX + 8.0, player.y, chunkZ + 8.0) > renderDistSq) {
+                if (player.position().horizontalDistanceToSqr(chunkX + 8.0, chunkZ + 8.0) > renderDistSq) {
                     continue
                 }
 
                 var color = if (isNew) newColor else oldColor
 
                 if (smooth && !isNew) {
-                    var totalWeight = 0.0
+                    var totalWeight = 0.0f
 
                     for (dx in -2..2) {
                         for (dz in -2..2) {
@@ -133,13 +134,13 @@ object ModuleNewChunks : ClientModule("NewChunks", ModuleCategories.RENDER) {
                             if (chunks[ChunkPos(chunk.x + dx, chunk.z + dz)] == true) {
                                 val dist = max(abs(dx), abs(dz))
 
-                                totalWeight += (3.0 - dist) / 2.0
+                                totalWeight += (3.0f - dist) / 2.0f
                             }
                         }
                     }
 
-                    if (totalWeight > 0.0) {
-                        val ratio = (totalWeight / 12.0).coerceAtMost(1.0)
+                    if (totalWeight > 0.0f) {
+                        val ratio = (totalWeight / 12.0f).coerceAtMost(1.0f)
 
                         color = oldColor.interpolateTo(newColor, ratio)
                     }
@@ -149,7 +150,6 @@ object ModuleNewChunks : ClientModule("NewChunks", ModuleCategories.RENDER) {
                     drawPlane(16f, 16f, color, color.darker())
                 }
             }
-            commitBatch()
         }
     }
 }

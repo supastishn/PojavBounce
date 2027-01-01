@@ -18,25 +18,29 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.criticals
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
-import net.ccbluex.liquidbounce.config.types.nesting.NoneChoice
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.NoneMode
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.global.GlobalSettingsTarget
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsBlink
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsJump
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsNoGround
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsPacket
+import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsRewound
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsTimer
 import net.ccbluex.liquidbounce.features.module.modules.movement.fly.ModuleFly
 import net.ccbluex.liquidbounce.features.module.modules.movement.liquidwalk.ModuleLiquidWalk
 import net.ccbluex.liquidbounce.utils.block.collideBlockIntersects
 import net.ccbluex.liquidbounce.utils.clicking.Clicker
-import net.ccbluex.liquidbounce.utils.client.sendStopSprinting
-import net.ccbluex.liquidbounce.utils.combat.findEnemy
+import net.ccbluex.liquidbounce.utils.client.isOlderThanOrEqual1_8
+import net.ccbluex.liquidbounce.utils.network.sendStopSprinting
+import net.ccbluex.liquidbounce.utils.combat.CombatManager
+import net.ccbluex.liquidbounce.utils.combat.CustomTargets
 import net.ccbluex.liquidbounce.utils.entity.box
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.CRITICAL_MODIFICATION
 import net.minecraft.world.effect.MobEffects.BLINDNESS
@@ -53,24 +57,21 @@ import net.minecraft.world.level.block.WebBlock
  */
 object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
 
-    init {
-        enableLock()
-    }
-
     val modes = choices("Mode", 1) {
         arrayOf(
-            NoneChoice(it),
+            NoneMode(it),
             CriticalsPacket,
             CriticalsNoGround,
             CriticalsJump,
             CriticalsBlink,
-            CriticalsTimer
+            CriticalsTimer,
+            CriticalsRewound
         )
     }.apply(::tagBy)
 
-    object WhenSprinting : ToggleableConfigurable(ModuleCriticals, "WhenSprinting", false) {
+    object WhenSprinting : ToggleableValueGroup(ModuleCriticals, "WhenSprinting", false) {
 
-        enum class StopSprintingMode(override val choiceName: String) : NamedChoice {
+        enum class StopSprintingMode(override val tag: String) : Tagged {
             NONE("None"),
             LEGIT("Legit"),
             ON_NETWORK("OnNetwork"),
@@ -79,7 +80,7 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
 
         override val running: Boolean
             get() = super.running && wouldDoCriticalHit(true)
-                && world.findEnemy(0.0f..enemyInRange) != null
+                && customTargets.findEnemy(0.0f..enemyInRange) != null
 
         val stopSprinting by enumChoice("StopSprinting", StopSprintingMode.LEGIT)
         private val enemyInRange by float("Range", 4.0f, 0.0f..10.0f)
@@ -89,7 +90,7 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
             priority = CRITICAL_MODIFICATION
         ) { event ->
             if (stopSprinting == StopSprintingMode.ON_ATTACK && player.wasSprinting) {
-                sendStopSprinting()
+                network.sendStopSprinting()
                 player.wasSprinting = false
             }
         }
@@ -117,7 +118,7 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
     /**
      * Just some visuals.
      */
-    object VisualsConfigurable : ToggleableConfigurable(this, "Visuals", false) {
+    object VisualsValueGroup : ToggleableValueGroup(this, "Visuals", false) {
 
         val fake by boolean("Fake", false)
 
@@ -155,29 +156,32 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
 
     init {
         tree(WhenSprinting)
-        tree(VisualsConfigurable)
+        tree(VisualsValueGroup)
     }
+
+    internal val customTargets = tree(CustomTargets(this, GlobalSettingsTarget.combat))
 
     /**
      * The Criticals selection mode
      */
-    enum class CriticalsSelectionMode(override val choiceName: String) : NamedChoice {
+    enum class CriticalsSelectionMode(override val tag: String) : Tagged {
 
         SMART("Smart"),
         IGNORE("Ignore"),
         ALWAYS("Always");
 
-        fun isCriticalHit(target: Entity): Boolean {
+        fun isCriticalHit(): Boolean {
             return when (this) {
                 IGNORE -> true
-                SMART -> !shouldWaitForCrit(target, ignoreState = true)
+                SMART -> !shouldWaitForCrit(ignoreState = true)
                 ALWAYS -> wouldDoCriticalHit()
             }
         }
 
         fun shouldStopSprinting(clicker: Clicker<*>, target: Entity?): Boolean {
-            // If we don't care about critical hits we don't have to stop sprinting.
-            if (this == IGNORE) {
+            // If we don't care about critical hits we don't have to stop sprinting,
+            // and up to 1.8 a sprinting hit can be critical.
+            if (this == IGNORE || isOlderThanOrEqual1_8) {
                 return false
             }
 
@@ -192,19 +196,19 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
 
     }
 
-    fun shouldWaitForCrit(target: Entity, ignoreState: Boolean = false) = when {
+    fun shouldWaitForCrit(ignoreState: Boolean = false) = when {
         CriticalsBlink.running && CriticalsBlink.isInState -> false
-        else -> CriticalsJump.shouldWaitForCrit(target, ignoreState)
+        else -> CriticalsJump.shouldWaitForCrit(ignoreState)
     }
 
-    fun allowsCriticalHit(ignoreOnGround: Boolean = false): Boolean {
-        val blockingEffects = arrayOf(LEVITATION, BLINDNESS, SLOW_FALLING)
+    private val blockingEffects = arrayOf(LEVITATION, BLINDNESS, SLOW_FALLING)
 
+    fun allowsCriticalHit(ignoreOnGround: Boolean = false): Boolean {
         val blockingConditions = booleanArrayOf(
             // Modules
             ModuleFly.running,
             ModuleLiquidWalk.running && ModuleLiquidWalk.standingOnWater(),
-            player.isInLava, player.isInWater, player.isPassenger,
+            player.isInLiquid, player.isPassenger,
             // Cobwebs
             player.box.collideBlockIntersects(checkCollisionShape = false) { it is WebBlock },
             // Effects
@@ -221,8 +225,8 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
     }
 
     fun canDoCriticalHit(ignoreOnGround: Boolean = false, ignoreSprint: Boolean = false) =
-        allowsCriticalHit(ignoreOnGround) && player.getAttackStrengthScale(0.5f) > 0.9f &&
-            (!player.isSprinting || ignoreSprint)
+        allowsCriticalHit(ignoreOnGround) && CombatManager.attackCooldownProgress() > 0.9f &&
+            (!player.isSprinting || ignoreSprint || isOlderThanOrEqual1_8)
 
     fun wouldDoCriticalHit(ignoreSprint: Boolean = false) =
         canDoCriticalHit(false, ignoreSprint) && player.fallDistance > 0.0

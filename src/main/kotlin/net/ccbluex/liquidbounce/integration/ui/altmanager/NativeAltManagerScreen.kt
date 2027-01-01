@@ -18,20 +18,29 @@
  */
 package net.ccbluex.liquidbounce.integration.ui.altmanager
 
-import net.ccbluex.liquidbounce.authlib.account.CrackedAccount
-import net.ccbluex.liquidbounce.authlib.account.MicrosoftAccount
-import net.ccbluex.liquidbounce.authlib.account.MinecraftAccount
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import net.ccbluex.liquidbounce.api.core.ioScope
+import net.ccbluex.liquidbounce.event.EventListener
+import net.ccbluex.liquidbounce.event.events.AccountManagerAdditionResultEvent
+import net.ccbluex.liquidbounce.event.events.AccountManagerLoginResultEvent
 import net.ccbluex.liquidbounce.features.account.AccountManager
+import net.ccbluex.liquidbounce.features.account.CrackedAccount
+import net.ccbluex.liquidbounce.features.account.MicrosoftAccount
+import net.ccbluex.liquidbounce.features.account.MinecraftAccount
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.utils.client.asPlainText
-import net.ccbluex.liquidbounce.utils.client.asText
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.minecraft.client.gui.GuiGraphics
+import net.ccbluex.liquidbounce.utils.client.randomUsername
+import net.ccbluex.liquidbounce.utils.text.asPlainText
+import net.ccbluex.liquidbounce.utils.text.asText
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.util.ARGB
 
 /**
@@ -54,7 +63,9 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
     private var statusMessage = ""
     private var statusColor = COLOR_WHITE
 
-    companion object {
+    private var busy = false
+
+    private companion object : EventListener {
         private const val ACCOUNT_ROW_HEIGHT = 24
         private const val LIST_TOP = 50
         private const val LIST_PADDING = 20
@@ -67,19 +78,48 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         private val COLOR_YELLOW = Color4b(255, 204, 102, 255)
     }
 
+    private fun showResult(message: String, error: String? = null) {
+        statusMessage = error ?: message
+        statusColor = if (error == null) COLOR_GREEN else COLOR_RED
+    }
+
+    private fun runAction(message: String, action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        statusMessage = message
+        statusColor = COLOR_YELLOW
+        ioScope.launch(Dispatchers.Main.immediate) {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showResult("", e.message ?: "Account operation failed")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun login(message: String, action: suspend () -> Unit) = runAction(message) {
+        on(AccountManagerLoginResultEvent::class.java) { result ->
+            mc.execute { showResult("Logged in as ${result.username}", result.error) }
+        }.use { action() }
+    }
+
     override fun init() {
         super.init()
 
-        val buttonWidth = 90
+        val spacing = 5
+        val buttonWidth = minOf(90, (width - 20 - spacing * 4) / 5)
         val buttonHeight = 20
         val buttonY = height - 30
-        val spacing = 5
 
         // Username field for adding cracked accounts
         usernameField = EditBox(font, width / 2 - 100, height - 60, 200, 20, "Username".asPlainText())
         usernameField!!.setMaxLength(16)
         usernameField!!.setHint("Enter username...".asPlainText())
-        addWidget(usernameField!!)
+        addRenderableWidget(usernameField!!)
 
         // Calculate button positions
         val totalWidth = buttonWidth * 5 + spacing * 4
@@ -87,13 +127,19 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
 
         // Add cracked account button
         addRenderableWidget(
-            Button.builder("Add Cracked".asPlainText()) {
+            Button.builder("Add".asPlainText()) {
                 val username = usernameField?.value ?: ""
                 if (username.isNotEmpty()) {
-                    AccountManager.newCrackedAccount(username)
-                    usernameField?.value = ""
-                    statusMessage = "Added account: $username"
-                    statusColor = COLOR_GREEN
+                    runAction("Adding account...") {
+                        on(AccountManagerAdditionResultEvent::class.java) { result ->
+                            mc.execute {
+                                if (result.username == username && usernameField?.value == username) {
+                                    usernameField?.value = ""
+                                }
+                                showResult("Added account: ${result.username}", result.error)
+                            }
+                        }.use { AccountManager.newCrackedAccount(username) }
+                    }
                 } else {
                     statusMessage = "Enter a username first!"
                     statusColor = COLOR_RED
@@ -105,9 +151,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         // Random account button
         addRenderableWidget(
             Button.builder("Random".asPlainText()) {
-                AccountManager.loginRandomCrackedAccount()
-                statusMessage = "Generating random account..."
-                statusColor = COLOR_YELLOW
+                login("Generating random account...") { AccountManager.loginCrackedAccount(randomUsername()) }
             }.bounds(xPos, buttonY, buttonWidth, buttonHeight).build()
         )
         xPos += buttonWidth + spacing
@@ -116,9 +160,8 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         addRenderableWidget(
             Button.builder("Login".asPlainText()) {
                 if (selectedIndex >= 0 && selectedIndex < AccountManager.accounts.size) {
-                    AccountManager.loginAccount(selectedIndex)
-                    statusMessage = "Logging in..."
-                    statusColor = COLOR_YELLOW
+                    val id = selectedIndex
+                    login("Logging in...") { AccountManager.loginAccount(id) }
                 } else {
                     statusMessage = "Select an account first!"
                     statusColor = COLOR_RED
@@ -131,11 +174,12 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         addRenderableWidget(
             Button.builder("Remove".asPlainText()) {
                 if (selectedIndex >= 0 && selectedIndex < AccountManager.accounts.size) {
-                    val account = AccountManager.accounts[selectedIndex]
-                    AccountManager.accounts.remove(account)
-                    statusMessage = "Removed account"
-                    statusColor = COLOR_GREEN
-                    selectedIndex = -1
+                    val id = selectedIndex
+                    runAction("Removing account...") {
+                        val removed = AccountManager.removeAccount(id)
+                        selectedIndex = -1
+                        showResult("Removed account: ${removed.username}")
+                    }
                 } else {
                     statusMessage = "Select an account first!"
                     statusColor = COLOR_RED
@@ -152,7 +196,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         )
     }
 
-    override fun render(context: GuiGraphics, mouseX: Int, mouseY: Int, delta: Float) {
+    override fun extractRenderState(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
         // Background
         context.fill(0, 0, width, height, ARGB.color(200, 20, 20, 30))
 
@@ -171,13 +215,10 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
             drawText(context, statusMessage, width / 2f - getTextWidth(statusMessage) / 2, height - 85f, statusColor)
         }
 
-        // Render username field
-        usernameField?.render(context, mouseX, mouseY, delta)
-
-        super.render(context, mouseX, mouseY, delta)
+        super.extractRenderState(context, mouseX, mouseY, delta)
     }
 
-    private fun renderAccountList(context: GuiGraphics, mouseX: Int, mouseY: Int) {
+    private fun renderAccountList(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
         val listX = LIST_PADDING
         val listWidth = width - LIST_PADDING * 2
         val listHeight = height - LIST_TOP - 100
@@ -221,7 +262,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         }
     }
 
-    private fun renderAccountRow(context: GuiGraphics, account: MinecraftAccount, index: Int, x: Int, y: Int, w: Int, mouseX: Int, mouseY: Int) {
+    private fun renderAccountRow(context: GuiGraphicsExtractor, account: MinecraftAccount, index: Int, x: Int, y: Int, w: Int, mouseX: Int, mouseY: Int) {
         val isHovered = mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + ACCOUNT_ROW_HEIGHT
         val isSelected = index == selectedIndex
 
@@ -234,7 +275,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         context.fill(x, y, x + w, y + ACCOUNT_ROW_HEIGHT - 2, bgColor)
 
         // Account info
-        val username = account.profile?.username ?: "Unknown"
+        val username = account.username
         val accountType = when (account) {
             is CrackedAccount -> "Cracked"
             is MicrosoftAccount -> "Microsoft"
@@ -252,24 +293,15 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
         drawText(context, "[$accountType]", x + w - getTextWidth("[$accountType]") - 8, y + 3f, typeColor)
     }
 
-    private fun drawText(context: GuiGraphics, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
-        val processedText = fontRenderer.process(text.asText(), color)
-        with(context) {
-            fontRenderer.draw(processedText) {
-                this.x = x
-                this.y = y
-                this.scale = fontScale
-                this.shadow = shadow
-            }
-        }
+    private fun drawText(context: GuiGraphicsExtractor, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
+        fontRenderer.draw(context, text.asText(), x, y, color = color, shadow = shadow, scale = fontScale)
     }
 
     private fun getTextWidth(text: String): Float {
-        val processedText = fontRenderer.process(text.asText(), COLOR_WHITE)
-        return fontRenderer.getStringWidth(processedText, shadow = true) * fontScale
+        return fontRenderer.getStringWidth(text.asText(), scale = fontScale, shadow = true)
     }
 
-    override fun mouseClicked(click: net.minecraft.client.input.MouseButtonEvent, doubled: Boolean): Boolean {
+    override fun mouseClicked(click: MouseButtonEvent, doubled: Boolean): Boolean {
         val mouseX = click.x.toInt()
         val mouseY = click.y.toInt()
         val listX = LIST_PADDING
@@ -288,9 +320,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
 
                     // Double click to login
                     if (doubled) {
-                        AccountManager.loginAccount(index)
-                        statusMessage = "Logging in..."
-                        statusColor = COLOR_YELLOW
+                        login("Logging in...") { AccountManager.loginAccount(index) }
                     }
                     return true
                 }
@@ -315,7 +345,7 @@ class NativeAltManagerScreen(private val parent: Screen?) : Screen("Alt Manager"
     }
 
     override fun onClose() {
-        mc.setScreen(parent)
+        mc.gui.setScreen(parent)
     }
 
     override fun isPauseScreen() = true

@@ -25,146 +25,121 @@ import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugGeometry
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.DebugCollection
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.DebuggedPoint
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugGeometry
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.utils.block.UnbreakableFirst
 import net.ccbluex.liquidbounce.utils.block.bed.isSelfBedChoices
 import net.ccbluex.liquidbounce.utils.block.placer.BlockPlacer
 import net.ccbluex.liquidbounce.utils.block.searchBedLayer
 import net.ccbluex.liquidbounce.utils.block.searchBlocksInCuboid
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.item.isAnyChest
 import net.ccbluex.liquidbounce.utils.item.isFullBlock
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+import net.ccbluex.liquidbounce.utils.math.center
+import net.ccbluex.liquidbounce.utils.math.distanceToCenterSqr
+import net.ccbluex.liquidbounce.utils.sorting.ComparatorChain
 import net.minecraft.core.BlockPos
 import net.minecraft.world.item.BlockItem
 import net.minecraft.world.level.block.BedBlock
+import kotlin.math.max
 
 object ModuleBedDefender : ClientModule("BedDefender", category = ModuleCategories.WORLD) {
 
     private val maxLayers by int("MaxLayers", 1, 1..5)
+    private val allowChests by boolean("AllowChests", false)
 
     private val isSelfBedMode = choices("SelfBed", 0, ::isSelfBedChoices)
 
-    private val placer = tree(BlockPlacer("Place", this, Priority.NOT_IMPORTANT, {
-        val selected = player.inventory.selectedSlot
-        var maxHardness = Float.MIN_VALUE
-        var maxCount = 0
-        var best: HotbarItemSlot? = null
+    private val blockSlotComparator = ComparatorChain<HotbarItemSlot>(
+        Comparator.comparing({
+            (it.itemStack.item as BlockItem).block
+        }, UnbreakableFirst),
+        ItemSlot.PREFER_MORE_ITEM,
+        HotbarItemSlot.PREFER_NEARBY,
+    )
 
-        Slots.OffhandWithHotbar.forEach {
-            if (!it.itemStack.isFullBlock()) {
-                return@forEach
-            }
-
-            val hardness = (it.itemStack.item as BlockItem).block.defaultDestroyTime()
-            // -1 is unbreakable
-            if (hardness < maxHardness && hardness != -1f || maxHardness == -1f && hardness != -1f) {
-                return@forEach
-            }
-
-            // prioritize blocks with a higher hardness
-            if (hardness > maxHardness || hardness == -1f && maxHardness != -1f) {
-                best = it
-                maxHardness = hardness
-                return@forEach
-            }
-
-            // prioritize stacks with a higher count
-            val count = it.itemStack.count
-            if (count > maxCount) {
-                best = it
-                maxCount = count
-            }
-
-            best!!
-
-            // prioritize stacks closer to the selected slot
-            val distance1a = (it.hotbarSlot - selected + 9) % 9
-            val distance1b = (selected - it.hotbarSlot + 9) % 9
-            val distance1 = minOf(distance1a, distance1b)
-
-            val distance2a = (best.hotbarSlot - selected + 9) % 9
-            val distance2b = (selected - best.hotbarSlot + 9) % 9
-            val distance2 = minOf(distance2a, distance2b)
-
-            if (distance1 < distance2) {
-                best = it
-            }
+    // Layer(ASC) Center Distance(DESC)
+    private val placementTargetComparator = Comparator
+        .comparingInt(IntLongPair::leftInt)
+        .thenComparingDouble {
+            -player.eyePosition.distanceToCenterSqr(it.rightLong())
         }
 
-        best
+    private fun findBestBlockSlot(): HotbarItemSlot? {
+        return Slots.OffhandWithHotbar
+            .filter {
+                val itemStack = it.itemStack
+                itemStack.isFullBlock() || allowChests && itemStack.isAnyChest
+            }
+            .minWithOrNull(blockSlotComparator)
+    }
+
+    private val placer = tree(BlockPlacer("Place", this, Priority.NOT_IMPORTANT, {
+        findBestBlockSlot()
     }, false))
 
     private val requiresSneak by boolean("RequiresSneak", false)
 
     @Suppress("unused")
     private val targetUpdater = handler<RotationUpdateEvent> {
-        if (!placer.ignoreOpenInventory && mc.screen is AbstractContainerScreen<*>) {
+        if (!placer.canAct()) {
             return@handler
         }
 
-        if (!placer.ignoreUsingItem && player.isUsingItem) {
-            return@handler
-        }
-
+        // The placer knows nothing about this option, so an empty queue is the only way to hold back
+        // placements while the player is not sneaking.
         if (requiresSneak && !player.isShiftKeyDown) {
+            placer.clear()
             return@handler
         }
 
-        placer.slotFinder(null) ?: return@handler
+        placer.slotFinder.apply(null) ?: return@handler
 
         val eyesPos = player.eyePosition
-        val rangeSq = placer.range * placer.range
+        val placementRange = max(placer.range, placer.wallRange)
 
         // The bed that need to be defended may be already covered, so we search further
-        val bedBlocks = eyesPos.searchBlocksInCuboid(placer.range + maxLayers + 1) { pos, state ->
+        val bedBlocks = eyesPos.searchBlocksInCuboid(placementRange + maxLayers + 1) { pos, state ->
             val block = state.block
             when {
                 block !is BedBlock -> false
-                else -> isSelfBedMode.activeChoice.shouldDefend(block, pos)
+                else -> isSelfBedMode.activeMode.shouldDefend(block, pos)
             }
         }
 
         // Get the closest bed block
         val (blockPos, state) = bedBlocks.minByOrNull {
             (blockPos, _) -> blockPos.distToCenterSqr(eyesPos)
-        } ?: return@handler
-
-        val mutable = BlockPos.MutableBlockPos()
-        val placementPositions = blockPos.searchBedLayer(state, maxLayers).filter { (_, pos) ->
-            mutable.set(pos).center.distanceToSqr(eyesPos) <= rangeSq
-        }.toCollection(mutableListOf())
-
-        if (placementPositions.isEmpty()) {
+        } ?: run {
+            // No bed left to defend, so the previous queue must not keep being placed.
+            placer.clear()
             return@handler
         }
 
-        val updatePositions = placementPositions.apply {
-            // Layer(ASC) Center Distance(DESC)
-            sortWith(
-                Comparator.comparingInt<IntLongPair> { it.leftInt() }
-                    .thenComparingDouble {
-                        -mutable.set(it.rightLong()).distToCenterSqr(eyesPos)
-                    }
-            )
+        val placementPositions = blockPos.searchBedLayer(state, maxLayers).toMutableList()
+
+        if (placementPositions.isEmpty()) {
+            placer.clear()
+            return@handler
         }
 
-        debugGeometry("PlacementPosition") {
-            ModuleDebug.DebugCollection(
-                updatePositions.map { (_, pos) ->
-                    ModuleDebug.DebuggedPoint(mutable.set(pos).center, Color4b.RED.with(a = 100))
+        placementPositions.sortWith(placementTargetComparator)
+
+        debugGeometry("PlacementPositions") {
+            DebugCollection(
+                placementPositions.map { (_, pos) ->
+                    DebuggedPoint(BlockPos.of(pos).center, Color4b.RED.with(a = 100))
                 }
             )
         }
 
         // Need ordered set (like TreeSet/LinkedHashSet)
-        placer.update(
-            updatePositions.mapTo(linkedSetOf()) {
-                BlockPos.of(it.rightLong())
-            }
-        )
+        placer.update(placementPositions.mapTo(linkedSetOf()) { BlockPos.of(it.rightLong()) })
     }
 
     override fun onDisabled() {

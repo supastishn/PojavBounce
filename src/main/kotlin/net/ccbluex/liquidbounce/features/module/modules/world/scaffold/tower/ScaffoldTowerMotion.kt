@@ -18,9 +18,9 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world.scaffold.tower
 
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.PlayerJumpEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold.isBlockBelow
 import net.minecraft.stats.Stats
@@ -43,26 +43,24 @@ object ScaffoldTowerMotion : ScaffoldTower("Motion") {
     }
 
     @Suppress("unused")
-    private val tickHandler = tickHandler {
+    private val tickHandler = handler<GameTickEvent> {
         if (!mc.options.keyJump.isDown || ModuleScaffold.blockCount <= 0 || !isBlockBelow) {
             jumpOffPosition = Double.NaN
-            return@tickHandler
+            return@handler
         }
 
         if (jumpOffPosition.isNaN()) {
-            return@tickHandler
+            return@handler
         }
 
         if (player.y > jumpOffPosition + triggerHeight) {
             player.setPos(player.x, truncate(player.y), player.z)
 
             player.deltaMovement.y = motion.toDouble()
-            player.setDeltaMovement(
-                player.deltaMovement.multiply(
-                    slow.toDouble(),
-                    1.0,
-                    slow.toDouble()
-                )
+            player.deltaMovement = player.deltaMovement.multiply(
+                slow.toDouble(),
+                1.0,
+                slow.toDouble()
             )
             player.awardStat(Stats.JUMP)
 

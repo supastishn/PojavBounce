@@ -18,21 +18,20 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura
 
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.destroy.SubmoduleCrystalDestroyer
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugParameter
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBox
+import net.ccbluex.liquidbounce.utils.network.MovePacketType
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
 import net.minecraft.network.protocol.game.ClientboundLoginPacket
-import net.minecraft.network.protocol.game.ServerboundInteractPacket
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
-import net.minecraft.world.InteractionHand
+import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.phys.AABB
 import kotlin.math.max
@@ -41,7 +40,7 @@ import kotlin.math.max
  * Allows the crystal aura to send a break packet right when a crystal is placed by predicting the
  * expected entity id.
  */
-object SubmoduleIdPredict : ToggleableConfigurable(ModuleCrystalAura, "IDPredict", false) {
+object SubmoduleIdPredict : ToggleableValueGroup(ModuleCrystalAura, "IDPredict", false) {
 
     /**
      * Sends a packet for all included offsets.
@@ -58,7 +57,7 @@ object SubmoduleIdPredict : ToggleableConfigurable(ModuleCrystalAura, "IDPredict
     /**
      * Sends an additional rotation packet.
      */
-    private object Rotate : ToggleableConfigurable(this, "Rotate", true) {
+    private object Rotate : ToggleableValueGroup(this, "Rotate", true) {
 
         val back by boolean("Back", false)
 
@@ -70,33 +69,15 @@ object SubmoduleIdPredict : ToggleableConfigurable(ModuleCrystalAura, "IDPredict
             }
 
             oldRotation = RotationManager.serverRotation
-            network.send(
-                ServerboundMovePlayerPacket.PosRot(
-                player.x,
-                player.y,
-                player.z,
-                rotation.yaw,
-                rotation.pitch,
-                player.onGround(),
-                player.horizontalCollision
-            ))
+            network.send(MovePacketType.FULL.generatePacket(rotation))
         }
 
         fun rotateBack() {
-            if (!enabled || !back || oldRotation == null) {
+            if (!enabled || !back) {
                 return
             }
 
-            network.send(
-                ServerboundMovePlayerPacket.PosRot(
-                player.x,
-                player.y,
-                player.z,
-                oldRotation!!.yaw,
-                oldRotation!!.pitch,
-                player.onGround(),
-                player.horizontalCollision
-            ))
+            network.send(MovePacketType.FULL.generatePacket(oldRotation ?: return))
         }
 
     }
@@ -108,7 +89,7 @@ object SubmoduleIdPredict : ToggleableConfigurable(ModuleCrystalAura, "IDPredict
     private var highestId = 0
         set(value) {
             field = value
-            ModuleDebug.debugParameter(ModuleCrystalAura, "Highest ID", highestId)
+            ModuleCrystalAura.debugParameter("Highest ID") { highestId }
         }
 
     override fun onEnabled() {
@@ -132,7 +113,7 @@ object SubmoduleIdPredict : ToggleableConfigurable(ModuleCrystalAura, "IDPredict
 
         val swingMode = SubmoduleCrystalDestroyer.swingMode
         if (!swingAlways) {
-            swingMode.swing(InteractionHand.MAIN_HAND)
+            swingMode.attackSwing()
         }
 
         offsetRange.forEach { idOffset ->
@@ -145,11 +126,10 @@ object SubmoduleIdPredict : ToggleableConfigurable(ModuleCrystalAura, "IDPredict
             }
 
             if (swingAlways) {
-                swingMode.swing(InteractionHand.MAIN_HAND)
+                swingMode.attackSwing()
             }
 
-            val packet = ServerboundInteractPacket(id, player.isShiftKeyDown, ServerboundInteractPacket.ATTACK_ACTION)
-            network.send(packet)
+            network.send(ServerboundAttackPacket(id))
             SubmoduleCrystalDestroyer.postAttackHandlers.forEach { it.attacked(id) }
         }
 

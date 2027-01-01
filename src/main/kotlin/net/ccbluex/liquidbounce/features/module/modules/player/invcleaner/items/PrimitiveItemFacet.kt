@@ -16,12 +16,13 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
+
 package net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.items
 
 import net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.ItemCategory
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
 import net.ccbluex.liquidbounce.utils.item.PreferStackSize
-import net.ccbluex.liquidbounce.utils.item.asItemFacetComparator
+import net.ccbluex.liquidbounce.utils.item.asHolderComparator
 import net.ccbluex.liquidbounce.utils.sorting.ComparatorChain
 
 class PrimitiveItemFacet(itemSlot: ItemSlot, override val category: ItemCategory, val worth: Int = 0) :
@@ -30,9 +31,8 @@ class PrimitiveItemFacet(itemSlot: ItemSlot, override val category: ItemCategory
         private val COMPARATOR =
             ComparatorChain<PrimitiveItemFacet>(
                 Comparator.comparingInt { it.worth },
-                PreferStackSize.PREFER_FEWER.asItemFacetComparator(),
-                PREFER_ITEMS_IN_HOTBAR,
-                STABILIZE_COMPARISON,
+                PreferStackSize.PREFER_FEWER.asHolderComparator(),
+                DEFAULT_TIE_BREAK,
             )
     }
 

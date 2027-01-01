@@ -20,35 +20,37 @@ package net.ccbluex.liquidbounce.integration.ui.clickgui
 
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import net.ccbluex.liquidbounce.config.ConfigSystem
-import net.ccbluex.liquidbounce.config.types.ChooseListValue
-import net.ccbluex.liquidbounce.config.types.MultiChooseListValue
-import net.ccbluex.liquidbounce.config.types.NamedChoice
 import net.ccbluex.liquidbounce.config.types.RangedValue
 import net.ccbluex.liquidbounce.config.types.Value
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
-import net.ccbluex.liquidbounce.features.module.ModuleCategory
-import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
+import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.ClientModule
+import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.ModuleCategory
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.utils.client.asPlainText
-import net.ccbluex.liquidbounce.utils.client.asText
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.minecraft.client.gui.GuiGraphics
+import net.ccbluex.liquidbounce.utils.input.renderText
+import net.ccbluex.liquidbounce.utils.text.asPlainText
+import net.ccbluex.liquidbounce.utils.text.asText
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.screens.Screen
-import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.client.input.CharacterEvent
 import net.minecraft.client.input.KeyEvent
+import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.util.ARGB
-import java.io.File
-import kotlin.math.max
-import kotlin.math.min
 
 /**
  * Native Minecraft GUI implementation of ClickGUI
@@ -61,7 +63,7 @@ import kotlin.math.min
  * - Slider controls for ranged values
  * - Inter font support
  */
-class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
+class NativeClickGuiScreen(private val parent: Screen? = null) : Screen("ClickGUI".asPlainText()) {
 
     private val panels = mutableListOf<CategoryPanel>()
     private var searchQuery = ""
@@ -88,7 +90,6 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         private const val PANEL_SPACING = 10
         private const val PANEL_MARGIN = 10
         private const val SEARCH_BAR_HEIGHT = 20
-        private const val UNBOUND_KEY_NAME = "None"
         private const val INDENT_PER_LEVEL = 6
         private const val MAX_PANEL_HEIGHT = 300
         private const val SLIDER_TRACK_HEIGHT = 4
@@ -233,7 +234,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
 
             // Use saved position if available, otherwise use calculated position
-            val categoryKey = category.choiceName
+            val categoryKey = category.tag
             val savedPos = savedPanelPositions[categoryKey]
             val panelX = savedPos?.first ?: xPos
             val panelY = savedPos?.second ?: yPos
@@ -254,9 +255,13 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         globalScrollOffset = savedGlobalScroll.coerceIn(0, max(0, maxGlobalScroll))
     }
 
+    override fun onClose() {
+        mc.gui.setScreen(parent)
+    }
+
     override fun removed() {
         for (panel in panels) {
-            val categoryKey = panel.category.choiceName
+            val categoryKey = panel.category.tag
             savedPanelPositions[categoryKey] = panel.x to panel.y
             savedPanelExpanded[categoryKey] = panel.expanded
             savedPanelScrollOffsets[categoryKey] = panel.scrollOffset
@@ -272,7 +277,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         super.removed()
     }
 
-    override fun render(context: GuiGraphics, mouseX: Int, mouseY: Int, delta: Float) {
+    override fun extractRenderState(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
         context.fill(0, 0, width, height, ARGB.color(180, 20, 20, 20))
 
         renderSearchBar(context, mouseX, mouseY)
@@ -300,28 +305,19 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             context.fill(scrollbarX, scrollbarTop, scrollbarX + 6, scrollbarTop + scrollbarHeight, 0x80888888.toInt())
         }
 
-        super.render(context, mouseX, mouseY, delta)
+        super.extractRenderState(context, mouseX, mouseY, delta)
     }
 
     // Helper method to draw text using Inter font
-    private fun drawText(context: GuiGraphics, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
-        val processedText = fontRenderer.process(text.asText(), color)
-        with(context) {
-            fontRenderer.draw(processedText) {
-                this.x = x
-                this.y = y
-                this.scale = fontScale
-                this.shadow = shadow
-            }
-        }
+    private fun drawText(context: GuiGraphicsExtractor, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
+        fontRenderer.draw(context, text.asText(), x, y, color = color, shadow = shadow, scale = fontScale)
     }
 
     private fun getTextWidth(text: String): Float {
-        val processedText = fontRenderer.process(text.asText(), COLOR_WHITE)
-        return fontRenderer.getStringWidth(processedText, shadow = true) * fontScale
+        return fontRenderer.getStringWidth(text.asText(), scale = fontScale, shadow = true)
     }
 
-    private fun renderSearchBar(context: GuiGraphics, mouseX: Int, mouseY: Int) {
+    private fun renderSearchBar(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
         val barX = PANEL_MARGIN
         val barY = PANEL_MARGIN
         val barWidth = width - PANEL_MARGIN * 2
@@ -580,7 +576,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         init {
             // Load saved module expanded states
             for (module in allModules) {
-                val key = "${category.choiceName}:${module.name}"
+                val key = "${category.tag}:${module.name}"
                 savedModuleExpanded[key]?.let { expanded ->
                     moduleExpandStates[module] = ExpandState().apply { this.expanded = expanded }
                 }
@@ -589,7 +585,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         fun saveModuleExpandedStates() {
             for ((module, state) in moduleExpandStates) {
-                val key = "${category.choiceName}:${module.name}"
+                val key = "${category.tag}:${module.name}"
                 savedModuleExpanded[key] = state.expanded
             }
         }
@@ -598,7 +594,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return moduleExpandStates.getOrPut(module) { ExpandState() }
         }
 
-        private fun getConfigurableExpandState(configurable: Any): ExpandState {
+        private fun getValueGroupExpandState(configurable: Any): ExpandState {
             return configurableExpandStates.getOrPut(configurable) { ExpandState() }
         }
 
@@ -625,13 +621,13 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         private fun getValueHeight(value: Value<*>): Int {
             return when {
-                value is MultiChooseListValue<*> -> CONFIGURABLE_HEADER_HEIGHT + value.choices.size * MULTI_CHOICE_ITEM_HEIGHT
+                value is MultiChoiceListValue<*> -> CONFIGURABLE_HEADER_HEIGHT + value.choices.size * MULTI_CHOICE_ITEM_HEIGHT
                 isSliderValue(value) -> SLIDER_HEIGHT
                 else -> SETTING_HEIGHT
             }
         }
 
-        fun render(context: GuiGraphics, mouseX: Int, mouseY: Int, delta: Float, fr: FontRenderer, scale: Float, searchQuery: String, globalScrollOffset: Int = 0) {
+        fun render(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float, fr: FontRenderer, scale: Float, searchQuery: String, globalScrollOffset: Int = 0) {
             val modules = getFilteredModules(searchQuery)
             if (modules.isEmpty() && searchQuery.isNotEmpty()) {
                 return
@@ -654,9 +650,9 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             context.fill(x, renderY, x + panelWidth, renderY + PANEL_HEADER_HEIGHT, headerColor)
 
             val displayName = if (modules.size != allModules.size) {
-                "${category.choiceName} (${modules.size})"
+                "${category.tag} (${modules.size})"
             } else {
-                category.choiceName
+                category.tag
             }
             drawPanelText(context, fr, scale, displayName, x + 4f, renderY + 3f, COLOR_WHITE)
 
@@ -682,21 +678,12 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
         }
 
-        private fun drawPanelText(context: GuiGraphics, fr: FontRenderer, scale: Float, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
-            val processedText = fr.process(text.asText(), color)
-            with(context) {
-                fr.draw(processedText) {
-                    this.x = x
-                    this.y = y
-                    this.scale = scale
-                    this.shadow = shadow
-                }
-            }
+        private fun drawPanelText(context: GuiGraphicsExtractor, fr: FontRenderer, scale: Float, text: String, x: Float, y: Float, color: Color4b, shadow: Boolean = true) {
+            fr.draw(context, text.asText(), x, y, color = color, shadow = shadow, scale = scale)
         }
 
         private fun getTextWidth(fr: FontRenderer, scale: Float, text: String): Float {
-            val processedText = fr.process(text.asText(), COLOR_WHITE)
-            return fr.getStringWidth(processedText, shadow = true) * scale
+            return fr.getStringWidth(text.asText(), scale = scale, shadow = true)
         }
 
         private fun calculateTotalContentHeight(modules: List<ClientModule> = allModules): Int {
@@ -711,13 +698,13 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return height
         }
 
-        private fun calculateSettingsHeight(configurable: Configurable, depth: Int): Int {
+        private fun calculateSettingsHeight(configurable: ValueGroup, depth: Int): Int {
             var height = 0
             val values = getFilteredValues(configurable)
             for (value in values) {
-                if (value is Configurable) {
+                if (value is ValueGroup) {
                     height += CONFIGURABLE_HEADER_HEIGHT
-                    val subExpandState = getConfigurableExpandState(value)
+                    val subExpandState = getValueGroupExpandState(value)
                     if (subExpandState.expanded) {
                         height += calculateSettingsHeight(value, depth + 1)
                     }
@@ -728,14 +715,14 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return height
         }
 
-        private fun getFilteredValues(configurable: Configurable): List<Value<*>> {
+        private fun getFilteredValues(configurable: ValueGroup): List<Value<*>> {
             return configurable.containedValues.filter { value ->
                 value.name != "Enabled" && value.name != "Bind" && value.name != "Hidden" && !value.notAnOption
             }
         }
 
         private fun renderModuleWithSettings(
-            context: GuiGraphics, module: ClientModule, startY: Int,
+            context: GuiGraphicsExtractor, module: ClientModule, startY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, depth: Int
         ): Int {
             var currentY = startY
@@ -745,14 +732,14 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             currentY += MODULE_HEIGHT
 
             if (expandState.expanded) {
-                currentY = renderConfigurableSettings(context, module, currentY, mouseX, mouseY, fr, scale, 1)
+                currentY = renderValueGroupSettings(context, module, currentY, mouseX, mouseY, fr, scale, 1)
             }
 
             return currentY
         }
 
         private fun renderModuleRow(
-            context: GuiGraphics, module: ClientModule, moduleY: Int,
+            context: GuiGraphicsExtractor, module: ClientModule, moduleY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, expandState: ExpandState
         ) {
             val isHovered = mouseX >= x && mouseX < x + panelWidth &&
@@ -776,8 +763,8 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 val indicator = if (isExpanded) "-" else "+"
                 drawPanelText(context, fr, scale, indicator, x + panelWidth - 12f, moduleY + 2f, COLOR_GRAY)
             } else {
-                val bindText = module.bind.keyName
-                if (bindText.isNotEmpty() && bindText != UNBOUND_KEY_NAME) {
+                val bindText = module.bind.renderText().string
+                if (!module.bind.isUnbound) {
                     val displayText = "[$bindText]"
                     val textW = getTextWidth(fr, scale, displayText)
                     drawPanelText(context, fr, scale, displayText, x + panelWidth - textW - 6f, moduleY + 2f, COLOR_DARK_GRAY)
@@ -785,8 +772,8 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
         }
 
-        private fun renderConfigurableSettings(
-            context: GuiGraphics, configurable: Configurable, startY: Int,
+        private fun renderValueGroupSettings(
+            context: GuiGraphicsExtractor, configurable: ValueGroup, startY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, depth: Int
         ): Int {
             var currentY = startY
@@ -795,16 +782,16 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             for (value in values) {
                 when (value) {
-                    is ChoiceConfigurable<*> -> {
-                        currentY = renderChoiceConfigurable(context, value, currentY, mouseX, mouseY, fr, scale, depth, indent)
+                    is ModeValueGroup<*> -> {
+                        currentY = renderModeValueGroup(context, value, currentY, mouseX, mouseY, fr, scale, depth, indent)
                     }
-                    is ToggleableConfigurable -> {
-                        currentY = renderToggleableConfigurable(context, value, currentY, mouseX, mouseY, fr, scale, depth, indent)
+                    is ToggleableValueGroup -> {
+                        currentY = renderToggleableValueGroup(context, value, currentY, mouseX, mouseY, fr, scale, depth, indent)
                     }
-                    is Configurable -> {
-                        currentY = renderNestedConfigurable(context, value, currentY, mouseX, mouseY, fr, scale, depth, indent)
+                    is ValueGroup -> {
+                        currentY = renderNestedValueGroup(context, value, currentY, mouseX, mouseY, fr, scale, depth, indent)
                     }
-                    is MultiChooseListValue<*> -> {
+                    is MultiChoiceListValue<*> -> {
                         currentY = renderMultiChooseValue(context, value, currentY, mouseX, mouseY, fr, scale, indent)
                     }
                     else -> {
@@ -821,12 +808,12 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return currentY
         }
 
-        private fun renderChoiceConfigurable(
-            context: GuiGraphics, choice: ChoiceConfigurable<*>, startY: Int,
+        private fun renderModeValueGroup(
+            context: GuiGraphicsExtractor, choice: ModeValueGroup<*>, startY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, depth: Int, indent: Int
         ): Int {
             var currentY = startY
-            val expandState = getConfigurableExpandState(choice)
+            val expandState = getValueGroupExpandState(choice)
             val isExpanded = expandState.expanded
             val isHovered = mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
                 mouseY >= currentY && mouseY < currentY + CONFIGURABLE_HEADER_HEIGHT
@@ -839,7 +826,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             context.fill(x + 4 + indent, currentY, x + panelWidth - 4, currentY + CONFIGURABLE_HEADER_HEIGHT, bgColor)
 
             val displayName = choice.name
-            val activeChoice = choice.activeChoice.name
+            val activeChoice = choice.activeMode.name
             drawPanelText(context, fr, scale, displayName, x + 6f + indent, currentY + 1f, COLOR_PURPLE, false)
 
             val choiceText = "[$activeChoice]"
@@ -852,21 +839,21 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             currentY += CONFIGURABLE_HEADER_HEIGHT
 
             if (isExpanded) {
-                val activeConfigurable = choice.activeChoice as? Configurable
-                if (activeConfigurable != null) {
-                    currentY = renderConfigurableSettings(context, activeConfigurable, currentY, mouseX, mouseY, fr, scale, depth + 1)
+                val activeValueGroup = choice.activeMode as? ValueGroup
+                if (activeValueGroup != null) {
+                    currentY = renderValueGroupSettings(context, activeValueGroup, currentY, mouseX, mouseY, fr, scale, depth + 1)
                 }
             }
 
             return currentY
         }
 
-        private fun renderToggleableConfigurable(
-            context: GuiGraphics, toggleable: ToggleableConfigurable, startY: Int,
+        private fun renderToggleableValueGroup(
+            context: GuiGraphicsExtractor, toggleable: ToggleableValueGroup, startY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, depth: Int, indent: Int
         ): Int {
             var currentY = startY
-            val expandState = getConfigurableExpandState(toggleable)
+            val expandState = getValueGroupExpandState(toggleable)
             val isExpanded = expandState.expanded
             val isHovered = mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
                 mouseY >= currentY && mouseY < currentY + CONFIGURABLE_HEADER_HEIGHT
@@ -894,18 +881,18 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             currentY += CONFIGURABLE_HEADER_HEIGHT
 
             if (isExpanded) {
-                currentY = renderConfigurableSettings(context, toggleable, currentY, mouseX, mouseY, fr, scale, depth + 1)
+                currentY = renderValueGroupSettings(context, toggleable, currentY, mouseX, mouseY, fr, scale, depth + 1)
             }
 
             return currentY
         }
 
-        private fun renderNestedConfigurable(
-            context: GuiGraphics, configurable: Configurable, startY: Int,
+        private fun renderNestedValueGroup(
+            context: GuiGraphicsExtractor, configurable: ValueGroup, startY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, depth: Int, indent: Int
         ): Int {
             var currentY = startY
-            val expandState = getConfigurableExpandState(configurable)
+            val expandState = getValueGroupExpandState(configurable)
             val isExpanded = expandState.expanded
             val isHovered = mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
                 mouseY >= currentY && mouseY < currentY + CONFIGURABLE_HEADER_HEIGHT
@@ -925,14 +912,14 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             currentY += CONFIGURABLE_HEADER_HEIGHT
 
             if (isExpanded) {
-                currentY = renderConfigurableSettings(context, configurable, currentY, mouseX, mouseY, fr, scale, depth + 1)
+                currentY = renderValueGroupSettings(context, configurable, currentY, mouseX, mouseY, fr, scale, depth + 1)
             }
 
             return currentY
         }
 
         private fun renderMultiChooseValue(
-            context: GuiGraphics, value: MultiChooseListValue<*>, startY: Int,
+            context: GuiGraphicsExtractor, value: MultiChoiceListValue<*>, startY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, indent: Int
         ): Int {
             var currentY = startY
@@ -976,7 +963,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 drawPanelText(context, fr, scale, checkboxText, x + 6f + indent + INDENT_PER_LEVEL, currentY + 1f, checkboxColor, false)
 
                 // Choice name
-                val choiceName = choice.choiceName
+                val choiceName = choice.tag
                 val nameColor = if (isSelected) COLOR_LIGHT_GREEN else COLOR_LIGHT_GRAY
                 drawPanelText(context, fr, scale, choiceName, x + 24f + indent + INDENT_PER_LEVEL, currentY + 1f, nameColor, false)
 
@@ -987,7 +974,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         }
 
         private fun renderSliderValue(
-            context: GuiGraphics, value: Value<*>, settingY: Int,
+            context: GuiGraphicsExtractor, value: Value<*>, settingY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, indent: Int
         ) {
             val isHovered = mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
@@ -1022,7 +1009,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
         }
 
-        private fun renderSingleSlider(context: GuiGraphics, value: Value<*>, sliderX: Int, sliderY: Int, sliderWidth: Int) {
+        private fun renderSingleSlider(context: GuiGraphicsExtractor, value: Value<*>, sliderX: Int, sliderY: Int, sliderWidth: Int) {
             val ranged = value as RangedValue<*>
             val fraction = when (val inner = ranged.get()) {
                 is Int -> {
@@ -1051,7 +1038,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             context.fill(thumbX, sliderY - 1, thumbX + SLIDER_THUMB_WIDTH, sliderY + SLIDER_TRACK_HEIGHT + 1, 0xFFFFFFFF.toInt())
         }
 
-        private fun renderDualSlider(context: GuiGraphics, value: Value<*>, sliderX: Int, sliderY: Int, sliderWidth: Int) {
+        private fun renderDualSlider(context: GuiGraphicsExtractor, value: Value<*>, sliderX: Int, sliderY: Int, sliderWidth: Int) {
             val ranged = value as RangedValue<*>
             val inner = ranged.get()
 
@@ -1101,7 +1088,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         }
 
         private fun renderSettingValue(
-            context: GuiGraphics, value: Value<*>, settingY: Int,
+            context: GuiGraphicsExtractor, value: Value<*>, settingY: Int,
             mouseX: Int, mouseY: Int, fr: FontRenderer, scale: Float, indent: Int
         ) {
             val isHovered = mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
@@ -1143,7 +1130,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 is Int -> inner.toString()
                 is Float -> String.format("%.1f", inner)
                 is Double -> String.format("%.2f", inner)
-                is NamedChoice -> inner.choiceName
+                is Tagged -> inner.tag
                 is Enum<*> -> inner.name
                 is ClosedFloatingPointRange<*> -> "${String.format("%.1f", inner.start)}..${String.format("%.1f", inner.endInclusive)}"
                 is IntRange -> "${inner.first}..${inner.last}"
@@ -1155,7 +1142,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return when (val inner = value.get()) {
                 is Boolean -> if (inner) 0xFF00FF00.toInt() else 0xFFFF6666.toInt()
                 is Number -> 0xFF66CCFF.toInt()
-                is NamedChoice -> 0xFFFFCC66.toInt()
+                is Tagged -> 0xFFFFCC66.toInt()
                 is ClosedFloatingPointRange<*>, is IntRange -> 0xFF66CCFF.toInt()
                 else -> 0xFFAAAAAA.toInt()
             }
@@ -1165,7 +1152,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return when (val inner = value.get()) {
                 is Boolean -> if (inner) COLOR_GREEN else COLOR_RED
                 is Number -> COLOR_CYAN
-                is NamedChoice -> COLOR_YELLOW
+                is Tagged -> COLOR_YELLOW
                 is ClosedFloatingPointRange<*>, is IntRange -> COLOR_CYAN
                 else -> COLOR_GRAY
             }
@@ -1236,7 +1223,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             currentY += MODULE_HEIGHT
 
             if (expandState.expanded) {
-                val result = handleConfigurableClick(module, mouseX, mouseY, button, currentY, 1)
+                val result = handleValueGroupClick(module, mouseX, mouseY, button, currentY, 1)
                 if (result.first) return true to result.second
                 currentY = result.second
             }
@@ -1244,8 +1231,8 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return false to currentY
         }
 
-        private fun handleConfigurableClick(
-            configurable: Configurable, mouseX: Double, mouseY: Double, button: Int, startY: Int, depth: Int
+        private fun handleValueGroupClick(
+            configurable: ValueGroup, mouseX: Double, mouseY: Double, button: Int, startY: Int, depth: Int
         ): Pair<Boolean, Int> {
             var currentY = startY
             val indent = depth * INDENT_PER_LEVEL
@@ -1253,12 +1240,12 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             for (value in values) {
                 when (value) {
-                    is ChoiceConfigurable<*> -> {
-                        val expandState = getConfigurableExpandState(value)
+                    is ModeValueGroup<*> -> {
+                        val expandState = getValueGroupExpandState(value)
                         if (mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
                             mouseY >= currentY && mouseY < currentY + CONFIGURABLE_HEADER_HEIGHT) {
                             when (button) {
-                                0 -> cycleChoiceConfigurable(value, false)
+                                0 -> cycleModeValueGroup(value, false)
                                 1 -> expandState.expanded = !expandState.expanded
                             }
                             return true to currentY
@@ -1266,16 +1253,16 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                         currentY += CONFIGURABLE_HEADER_HEIGHT
 
                         if (expandState.expanded) {
-                            val activeConfigurable = value.activeChoice as? Configurable
-                            if (activeConfigurable != null) {
-                                val result = handleConfigurableClick(activeConfigurable, mouseX, mouseY, button, currentY, depth + 1)
+                            val activeValueGroup = value.activeMode as? ValueGroup
+                            if (activeValueGroup != null) {
+                                val result = handleValueGroupClick(activeValueGroup, mouseX, mouseY, button, currentY, depth + 1)
                                 if (result.first) return result
                                 currentY = result.second
                             }
                         }
                     }
-                    is ToggleableConfigurable -> {
-                        val expandState = getConfigurableExpandState(value)
+                    is ToggleableValueGroup -> {
+                        val expandState = getValueGroupExpandState(value)
                         if (mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
                             mouseY >= currentY && mouseY < currentY + CONFIGURABLE_HEADER_HEIGHT) {
                             when (button) {
@@ -1287,13 +1274,13 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                         currentY += CONFIGURABLE_HEADER_HEIGHT
 
                         if (expandState.expanded) {
-                            val result = handleConfigurableClick(value, mouseX, mouseY, button, currentY, depth + 1)
+                            val result = handleValueGroupClick(value, mouseX, mouseY, button, currentY, depth + 1)
                             if (result.first) return result
                             currentY = result.second
                         }
                     }
-                    is Configurable -> {
-                        val expandState = getConfigurableExpandState(value)
+                    is ValueGroup -> {
+                        val expandState = getValueGroupExpandState(value)
                         if (mouseX >= x + indent && mouseX < x + panelWidth - 4 &&
                             mouseY >= currentY && mouseY < currentY + CONFIGURABLE_HEADER_HEIGHT) {
                             if (button == 1) {
@@ -1304,12 +1291,12 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                         currentY += CONFIGURABLE_HEADER_HEIGHT
 
                         if (expandState.expanded) {
-                            val result = handleConfigurableClick(value, mouseX, mouseY, button, currentY, depth + 1)
+                            val result = handleValueGroupClick(value, mouseX, mouseY, button, currentY, depth + 1)
                             if (result.first) return result
                             currentY = result.second
                         }
                     }
-                    is MultiChooseListValue<*> -> {
+                    is MultiChoiceListValue<*> -> {
                         // Skip the header row
                         currentY += CONFIGURABLE_HEADER_HEIGHT
 
@@ -1319,7 +1306,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                                 mouseY >= currentY && mouseY < currentY + MULTI_CHOICE_ITEM_HEIGHT) {
                                 if (button == 0) {
                                     @Suppress("UNCHECKED_CAST")
-                                    (value as MultiChooseListValue<NamedChoice>).toggle(choice as NamedChoice)
+                                    (value as MultiChoiceListValue<Tagged>).toggle(choice as Tagged)
                                 }
                                 return true to currentY
                             }
@@ -1361,7 +1348,7 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
                                     val startThumbX = sliderX + (sliderWidth * startFrac)
                                     val endThumbX = sliderX + (sliderWidth * endFrac)
-                                    if (kotlin.math.abs(mouseX - startThumbX) < kotlin.math.abs(mouseX - endThumbX)) 0 else 1
+                                    if (abs(mouseX - startThumbX) < abs(mouseX - endThumbX)) 0 else 1
                                 } else {
                                     0
                                 }
@@ -1381,15 +1368,15 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return false to currentY
         }
 
-        private fun cycleChoiceConfigurable(choice: ChoiceConfigurable<*>, reverse: Boolean) {
-            val choices = choice.choices.toList()
-            val currentIndex = choices.indexOf(choice.activeChoice)
+        private fun cycleModeValueGroup(choice: ModeValueGroup<*>, reverse: Boolean) {
+            val choices = choice.modes.toList()
+            val currentIndex = choices.indexOf(choice.activeMode)
             val newIndex = if (reverse) {
                 (currentIndex - 1 + choices.size) % choices.size
             } else {
                 (currentIndex + 1) % choices.size
             }
-            choice.setByString(choices[newIndex].choiceName)
+            choice.setByString(choices[newIndex].tag)
         }
 
         private fun handleSettingClick(value: Value<*>, button: Int) {
@@ -1403,15 +1390,15 @@ class NativeClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                     @Suppress("UNCHECKED_CAST")
                     activeTextEdit = TextEditState(value as Value<String>, inner, inner.length)
                 }
-                is NamedChoice -> {
-                    if (value is ChooseListValue<*>) {
+                is Tagged -> {
+                    if (value is ChoiceListValue<*>) {
                         cycleChoice(value, button == 1)
                     }
                 }
             }
         }
 
-        private fun <T : NamedChoice> cycleChoice(value: ChooseListValue<T>, reverse: Boolean) {
+        private fun <T : Tagged> cycleChoice(value: ChoiceListValue<T>, reverse: Boolean) {
             val choices = value.choices.toList()
             val currentIndex = choices.indexOf(value.get())
             val newIndex = if (reverse) {

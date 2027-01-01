@@ -21,113 +21,42 @@ package net.ccbluex.liquidbounce.features.command
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import net.ccbluex.liquidbounce.config.ConfigSystem
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.ChatSendEvent
 import net.ccbluex.liquidbounce.event.events.ClientShutdownEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
 import net.ccbluex.liquidbounce.lang.translation
 import net.ccbluex.liquidbounce.utils.client.MessageMetadata
-import net.ccbluex.liquidbounce.utils.client.asPlainText
+import net.ccbluex.liquidbounce.utils.text.asPlainText
 import net.ccbluex.liquidbounce.utils.client.bold
 import net.ccbluex.liquidbounce.utils.client.chat
+import net.ccbluex.liquidbounce.utils.client.error.stackTraceText
 import net.ccbluex.liquidbounce.utils.client.highlight
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.markAsError
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.onClick
+import net.ccbluex.liquidbounce.utils.client.onHover
 import net.ccbluex.liquidbounce.utils.client.regular
 import net.ccbluex.liquidbounce.utils.client.removeMessage
-import net.ccbluex.liquidbounce.utils.client.variable
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention
-import net.ccbluex.liquidbounce.utils.kotlin.MinecraftDispatcher
+import net.ccbluex.liquidbounce.utils.text.DelegatedComponent
 import net.minecraft.ChatFormatting
 import net.minecraft.network.chat.ClickEvent
-import okio.appendingSink
-import okio.buffer
-import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.time.Duration.Companion.seconds
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.util.Util
 
 /**
  * Links minecraft with the command engine
  */
 object CommandExecutor : EventListener {
 
-    private val commandHistoryFile = File(ConfigSystem.rootFolder, "command_history.txt")
-
     @Volatile
     private var isShuttingDown: Boolean = false
-
-    /**
-     * Add a wrapped suspend handler to [net.ccbluex.liquidbounce.features.command.builder.CommandBuilder]
-     * if you don't want to block the render thread.
-     *
-     * @param allowParallel allow or prevent duplicated executions
-     * @author MukjepScarlet
-     */
-    fun CommandBuilder.suspendHandler(
-        allowParallel: Boolean = false,
-        handler: Command.Handler.Suspend,
-    ) = if (allowParallel) {
-        this.handler {
-            commandCoroutineScope.launch(CoroutineName(command.name)) {
-                with(handler) { this@handler() }
-            }
-        }
-    } else {
-        val running = AtomicBoolean(false)
-        this.handler {
-            if (!running.compareAndSet(false, true)) {
-                chat(
-                    markAsError(
-                        translation("liquidbounce.commandManager.commandExecuting", command.name)
-                    ),
-                    command
-                )
-                return@handler
-            }
-
-            // Progress message job
-            val progressMessageMetadata = MessageMetadata(id = "C${command.name}#progress", remove = true)
-            val progressJob = commandCoroutineScope.launch(CoroutineName("${command.name} Progress")) {
-                val startAt = System.currentTimeMillis()
-                var n = 0
-                val chars = charArrayOf('|', '/', '-', '\\')
-                while (isActive) {
-                    delay(0.25.seconds)
-                    val duration = (System.currentTimeMillis() - startAt) / 1000
-                    val char = chars[n % chars.size]
-                    chat(
-                        regular("<$char> Executing command "),
-                        variable(command.name),
-                        regular(" ("),
-                        variable(duration.toString()),
-                        regular("s)"),
-                        metadata = progressMessageMetadata
-                    )
-                    n++
-                }
-            }
-
-            // Handler job
-            commandCoroutineScope.launch(CoroutineName(command.name)) {
-                with(handler) { this@handler() }
-            }.invokeOnCompletion {
-                running.set(false)
-                progressJob.cancel()
-                mc.gui.chat.removeMessage(progressMessageMetadata.id)
-            }
-        }
-    }
 
     /**
      * Handling exceptions for suspend handlers
@@ -143,16 +72,16 @@ object CommandExecutor : EventListener {
     /**
      * Render thread scope
      */
-    private val commandCoroutineScope = CoroutineScope(
-        MinecraftDispatcher + SupervisorJob() + coroutineExceptionHandler
+    internal val commandCoroutineScope = CoroutineScope(
+        Dispatchers.Main + SupervisorJob() + coroutineExceptionHandler
     )
 
     internal fun handleExceptions(e: Throwable) {
         when (e) {
             is CommandException -> {
-                mc.gui.chat.removeMessage("CommandManager#error")
+                mc.gui.hud.chat.removeMessage("CommandManager#error")
                 val data = MessageMetadata(id = "CommandManager#error", remove = false)
-                chat(e.text.withStyle(ChatFormatting.RED), metadata = data)
+                chat(e.text.copy().withStyle(ChatFormatting.RED), metadata = data)
 
                 if (e.usageInfo.isNotEmpty()) {
                     chat(highlight("Usage: ").bold(true), metadata = data)
@@ -161,7 +90,7 @@ object CommandExecutor : EventListener {
                     // ⬥ .friend add <name> [<alias>]
                     // ⬥ .friend remove <name>
                     for (usage in e.usageInfo) {
-                        val prefix = CommandManager.Options.prefix
+                        val prefix = CommandManager.GlobalSettings.prefix
                         val text = regular("")
                             .append("\u2B25 ".asPlainText(ChatFormatting.BLUE))
                             .append(regular(prefix))
@@ -173,13 +102,16 @@ object CommandExecutor : EventListener {
                 }
             }
             else -> {
+                val hoverText = DelegatedComponent.lazy { e.stackTraceText() }
+
                 chat(
                     markAsError(
                         translation(
                             "liquidbounce.commandManager.exceptionOccurred",
-                            e.javaClass.simpleName ?: "Class name missing", e.message ?: "No message"
+                            e.javaClass.simpleName ?: "Class name missing".asPlainText(ChatFormatting.ITALIC),
+                            e.message ?: "No message".asPlainText(ChatFormatting.ITALIC),
                         )
-                    ),
+                    ).onHover(HoverEvent.ShowText(hoverText)),
                     metadata = MessageMetadata(id = "CommandManager#error")
                 )
                 logger.error("An exception occurred while executing a command", e)
@@ -198,11 +130,11 @@ object CommandExecutor : EventListener {
      */
     @Suppress("unused")
     private val chatEventHandler = handler<ChatSendEvent>(priority = EventPriorityConvention.FIRST_PRIORITY) {
-        if (!it.message.startsWith(CommandManager.Options.prefix)) {
+        if (!it.message.startsWith(CommandManager.GlobalSettings.prefix)) {
             return@handler
         }
 
-        val commandBody = it.message.substring(CommandManager.Options.prefix.length)
+        val commandBody = it.message.substring(CommandManager.GlobalSettings.prefix.length)
         try {
             CommandManager.execute(commandBody)
         } catch (e: Throwable) {
@@ -211,9 +143,12 @@ object CommandExecutor : EventListener {
             it.cancelEvent()
         }
 
-        commandHistoryFile.appendingSink().buffer().use { sink ->
-            sink.writeUtf8(commandBody)
-                .writeByte('\n'.code)
+        Util.nonCriticalIoPool().execute {
+            val history = CommandManager.GlobalSettings.history.absoluteFile
+            if (!history.exists() || (history.isFile && history.canWrite())) {
+                history.parentFile?.mkdirs()
+                history.appendText("$commandBody\n")
+            }
         }
     }
 }

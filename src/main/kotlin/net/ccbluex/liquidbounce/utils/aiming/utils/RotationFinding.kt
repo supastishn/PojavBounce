@@ -20,41 +20,62 @@
 
 package net.ccbluex.liquidbounce.utils.aiming.utils
 
-import net.ccbluex.fastutil.step
-import net.ccbluex.liquidbounce.features.misc.DebuggedOwner
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.DebuggedBox
+import net.ccbluex.liquidbounce.features.module.modules.render.debug.debugGeometry
 import net.ccbluex.liquidbounce.render.FULL_BOX
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.data.RotationWithVector
 import net.ccbluex.liquidbounce.utils.aiming.preference.LeastDifferencePreference
 import net.ccbluex.liquidbounce.utils.aiming.preference.RotationPreference
-import net.ccbluex.liquidbounce.utils.block.getState
+import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.client.world
-import net.ccbluex.liquidbounce.utils.entity.getNearestPoint
-import net.ccbluex.liquidbounce.utils.kotlin.range
+import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.math.center
 import net.ccbluex.liquidbounce.utils.math.firstHit
+import net.ccbluex.liquidbounce.utils.math.fma
+import net.ccbluex.liquidbounce.utils.math.geometry.AlignedFace
+import net.ccbluex.liquidbounce.utils.math.getNearestPoint
 import net.ccbluex.liquidbounce.utils.math.isHitByLine
 import net.ccbluex.liquidbounce.utils.math.minus
 import net.ccbluex.liquidbounce.utils.math.plus
 import net.ccbluex.liquidbounce.utils.math.sq
-import net.ccbluex.liquidbounce.utils.math.times
-import net.ccbluex.liquidbounce.utils.math.toVec3d
+import net.ccbluex.liquidbounce.utils.math.toSortedAabbs
+import net.ccbluex.liquidbounce.utils.raytracing.clip
+import net.ccbluex.liquidbounce.utils.raytracing.isFacingBlock
+import net.ccbluex.liquidbounce.utils.raytracing.hasLineOfSight
+import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.world.level.ClipContext
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
 import kotlin.math.max
+import kotlin.math.sqrt
 
-private val ITERATION_PROPORTIONS = 0.05..0.95 step 0.1
-private val ITERATION_PROPORTIONS_PRECISE = 0.05..0.95 step 0.05
+/**
+ * Distance between sampled points when walking the surface of a hitbox or a block face.
+ */
+private const val SURFACE_SAMPLE_SPACING = 0.1
+
+/**
+ * Target number of points per face; a larger face widens the spacing rather than producing more points.
+ */
+private const val MAX_POINTS_PER_FACE = 100
+
+private val ITERATION_PROPORTIONS_LOOSE = doubleArrayOf(0.1, 0.5, 0.9)
+private val ITERATION_PROPORTIONS = doubleArrayOf(0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95)
+private val ITERATION_PROPORTIONS_PRECISE = doubleArrayOf(
+    0.05, 0.1, 0.15, 0.2, 0.25, 0.30, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95
+)
 
 fun raytraceBlockRotation(
     eyes: Vec3,
@@ -63,18 +84,49 @@ fun raytraceBlockRotation(
     range: Double,
     wallsRange: Double,
 ): RotationWithVector? {
-    val offset = Vec3.atLowerCornerOf(pos)
-    val shape = state.getShape(world, pos, CollisionContext.of(player))
+    val outlineShape = state.getShape(world, pos, CollisionContext.of(player))
+    if (outlineShape.isEmpty) {
+        return null
+    }
 
-    for (box in shape.toAabbs().sortedByDescending { it.size }) {
-        return raytraceBox(
-            eyes,
-            box.move(offset),
-            range,
-            wallsRange,
-            visibilityPredicate = BlockVisibilityPredicate(pos),
-            rotationPreference = LeastDifferencePreference(Rotation.lookingAt(point = pos.center, from = eyes))
+    return raytraceBoxes(
+        eyes = eyes,
+        boxes = outlineShape.move(pos).toSortedAabbs(),
+        range = range,
+        wallsRange = wallsRange,
+        visibilityPredicate = VisibilityPredicate.Block(pos, null),
+        rotationPreference = LeastDifferencePreference(
+            Rotation.lookingAt(point = pos.center, from = eyes)
+        ),
+    )
+}
+
+/**
+ * Aims at the first block from [candidates] whose face is reachable within the given ranges and
+ * returns its position, or null if none is reachable. Skips setting the rotation target when
+ * [rotate] is false, e.g. when another module owns the rotation.
+ */
+fun RotationsValueGroup.selectBlockTarget(
+    range: Float,
+    wallsRange: Float,
+    candidates: Iterable<Pair<BlockPos, BlockState>>,
+    considerInventory: Boolean = true,
+    rotate: Boolean = true,
+): BlockPos? {
+    for ((blockPos, state) in candidates) {
+        val (rotation, _) = raytraceBlockRotation(
+            player.eyePosition,
+            blockPos,
+            state,
+            range = range.toDouble(),
+            wallsRange = wallsRange.toDouble()
         ) ?: continue
+
+        if (rotate) {
+            rotateTo(rotation, Priority.IMPORTANT_FOR_USAGE_1, considerInventory = considerInventory)
+        }
+
+        return blockPos
     }
 
     return null
@@ -96,32 +148,26 @@ fun canSeeUpperBlockSide(
     val y = pos.y + 0.99
     val minZ = pos.z.toDouble()
 
-    val rangeXZ = doubleArrayOf(0.1, 0.5, 0.9)
+    val topFace = AlignedFace(
+        Vec3(minX, y, minZ),
+        Vec3(minX + 1.0, y, minZ + 1.0),
+    )
 
-    for (x in rangeXZ) {
-        for (z in rangeXZ) {
-            val vec3 = Vec3(minX + x, y, minZ + z)
+    return !topFace.forEachSamplePoint(ITERATION_PROPORTIONS_LOOSE) { vec3 ->
+        val distanceSq = eyes.distanceToSqr(vec3)
 
-            // skip because of out of range
-            val distance = eyes.distanceToSqr(vec3)
-
-            if (distance > rangeSquared) {
-                continue
-            }
-
-            // check if target is visible to eyes
-            val visible = facingBlock(eyes, vec3, pos, Direction.UP)
-
-            // skip because not visible in range
-            if (!visible && distance > wallsRangeSquared) {
-                continue
-            }
-
-            return true
+        if (distanceSq > rangeSquared) {
+            return@forEachSamplePoint true
         }
-    }
 
-    return false
+        val visible = player.isFacingBlock(eyes, vec3, pos, Direction.UP)
+
+        if (!visible && distanceSq > wallsRangeSquared) {
+            return@forEachSamplePoint true
+        }
+
+        false
+    }
 }
 
 private open class BestRotationTracker(val comparator: Comparator<Rotation>, val ignoreVisibility: Boolean = false) {
@@ -158,29 +204,24 @@ private open class BestRotationTracker(val comparator: Comparator<Rotation>, val
 
 }
 
-/**
- * This should not be reused, as it caches the current player eye position!
- */
 private class PrePlaningTracker(
     comparator: Comparator<Rotation>,
+    private val eyes: Vec3,
     private val futureTarget: AABB,
     ignoreVisibility: Boolean = false
 ) : BestRotationTracker(comparator, ignoreVisibility) {
 
-    private val eyes = player.eyePosition
-    private val bestVisibleIntersects = false
-    private val bestInvisibleIntersects = false
-
     override fun getIsRotationBetter(base: RotationWithVector?, newRotation: RotationWithVector,
                                      visible: Boolean): Boolean {
+        val currentIntersects = base?.let { futureTarget.isHitByLine(eyes, it.vec) } ?: false
         val intersects = futureTarget.isHitByLine(eyes, newRotation.vec)
 
-        val isBetterWhenVisible = visible && !bestVisibleIntersects
-        val isBetterWhenInvisible = !visible && !bestInvisibleIntersects
+        val isBetterWhenVisible = visible && !currentIntersects
+        val isBetterWhenInvisible = !visible && !currentIntersects
         val shouldPreferNewRotation = intersects && (isBetterWhenVisible || isBetterWhenInvisible)
 
-        val isWorseWhenVisible = visible && bestVisibleIntersects
-        val isWorseWhenInvisible = !visible && bestInvisibleIntersects
+        val isWorseWhenVisible = visible && currentIntersects
+        val isWorseWhenInvisible = !visible && currentIntersects
         val shouldPreferCurrentRotation = !intersects && (isWorseWhenVisible || isWorseWhenInvisible)
 
         return when {
@@ -193,48 +234,46 @@ private class PrePlaningTracker(
 }
 
 fun interface VisibilityPredicate {
+
     fun isVisible(
         eyesPos: Vec3,
         targetSpot: Vec3,
     ): Boolean
-}
 
-class BlockVisibilityPredicate(private val expectedTarget: BlockPos) : VisibilityPredicate {
-    override fun isVisible(
-        eyesPos: Vec3,
-        targetSpot: Vec3,
-    ): Boolean {
-        return facingBlock(eyesPos, targetSpot, this.expectedTarget)
-    }
-}
-
-object BoxVisibilityPredicate : VisibilityPredicate, DebuggedOwner {
-    override fun isVisible(
-        eyesPos: Vec3,
-        targetSpot: Vec3,
-    ): Boolean {
-//        debugGeometry("TargetSpot") { ModuleDebug.DebuggedPoint(targetSpot, color = Color4b.LIQUID_BOUNCE) }
-
-        return canSeePointFrom(eyesPos, targetSpot)
-    }
-}
-
-private fun pointOnBlockSide(
-    side: Direction,
-    a: Double,
-    b: Double,
-    box: AABB,
-): Vec3 {
-    val spot = when (side) {
-        Direction.DOWN -> Vec3(a, 0.0, b)
-        Direction.UP -> Vec3(a, 1.0, b)
-        Direction.NORTH -> Vec3(a, b, 0.0)
-        Direction.SOUTH -> Vec3(a, b, 1.0)
-        Direction.WEST -> Vec3(0.0, a, b)
-        Direction.EAST -> Vec3(1.0, a, b)
+    @JvmRecord
+    data class Block(
+        val blockPos: BlockPos,
+        val side: Direction?,
+    ) : VisibilityPredicate {
+        override fun isVisible(eyesPos: Vec3, targetSpot: Vec3): Boolean =
+            player.isFacingBlock(eyesPos, targetSpot, this.blockPos, this.side)
     }
 
-    return Vec3(spot.x * box.xsize, spot.y * box.ysize, spot.z * box.zsize)
+    data object Outline : VisibilityPredicate {
+        override fun isVisible(
+            eyesPos: Vec3,
+            targetSpot: Vec3
+        ): Boolean = world.clip(
+            eyesPos,
+            targetSpot,
+            ClipContext.Block.OUTLINE,
+            ClipContext.Fluid.NONE,
+            player,
+        ).type == HitResult.Type.MISS
+    }
+
+    data object Collider : VisibilityPredicate {
+        override fun isVisible(
+            eyesPos: Vec3,
+            targetSpot: Vec3
+        ): Boolean = world.clip(
+            eyesPos,
+            targetSpot,
+            ClipContext.Block.COLLIDER,
+            ClipContext.Fluid.NONE,
+            player,
+        ).type == HitResult.Type.MISS
+    }
 }
 
 @Suppress("detekt:complexity.LongParameterList", "detekt.NestedBlockDepth")
@@ -244,57 +283,124 @@ fun raytraceBlockSide(
     eyes: Vec3,
     rangeSquared: Double,
     wallsRangeSquared: Double,
-    shapeContext: CollisionContext
+    collisionContext: CollisionContext,
 ): RotationWithVector? {
-    pos.getState()?.getShape(world, pos, shapeContext)?.let { shape ->
-        val sortedShapes = shape.toAabbs().sortedByDescending { it.size }
-        for (boxShape in sortedShapes) {
-            val box = boxShape.move(pos)
-            val visibilityPredicate = BoxVisibilityPredicate
+    val outlineShape = pos.state?.getShape(world, pos, collisionContext) ?: return null
+    if (outlineShape.isEmpty) {
+        return null
+    }
 
-            val bestRotationTracker = BestRotationTracker(LeastDifferencePreference.LEAST_DISTANCE_TO_CURRENT_ROTATION)
+    return raytraceBlockSideBoxes(
+        side = side,
+        boxes = outlineShape.toSortedAabbs(),
+        offset = pos,
+        eyes = eyes,
+        rangeSquared = rangeSquared,
+        wallsRangeSquared = wallsRangeSquared,
+        rotationPreference = LeastDifferencePreference.leastDifferenceToCurrentRotation(),
+        visibilityPredicate = VisibilityPredicate.Outline,
+    )
+}
 
-//            val nearestSpotOnSide = getNearestPointOnSide(eyes, box, side)
+/**
+ * Samples one block face across every box in a voxel shape and returns the globally best rotation.
+ *
+ * Visible hits are constrained by [rangeSquared]; non-visible hits may still be accepted within
+ * [wallsRangeSquared].
+ */
+@Suppress("LongParameterList")
+internal fun raytraceBlockSideBoxes(
+    side: Direction,
+    boxes: Iterable<AABB>,
+    offset: BlockPos,
+    eyes: Vec3,
+    rangeSquared: Double,
+    wallsRangeSquared: Double,
+    rotationPreference: Comparator<Rotation>,
+    visibilityPredicate: VisibilityPredicate,
+): RotationWithVector? {
+    // Compare candidates across the full voxel shape so later sub-boxes can still beat earlier ones.
+    val bestRotationTracker = BestRotationTracker(rotationPreference)
 
-//            considerSpot(
-//                nearestSpotOnSide,
-//                box,
-//                eyes,
-//                visibilityPredicate,
-//                rangeSquared,
-//                wallsRangeSquared,
-//                nearestSpotOnSide,
-//                bestRotationTracker,
-//            )
-//            chat(side.toString())
+    for (box in boxes) {
+        val boxWithOffset = box + offset
+        val face = AlignedFace.get(side, boxWithOffset)
 
-
-            range(ITERATION_PROPORTIONS, ITERATION_PROPORTIONS) { a, b ->
-                val spot = pointOnBlockSide(side, a, b, box) + pos.toVec3d()
-
-                bestRotationTracker.considerSpot(
-                    spot,
-                    box,
-                    eyes,
-                    visibilityPredicate,
-                    rangeSquared,
-                    wallsRangeSquared,
-                    spot,
-                )
-            }
-
-            bestRotationTracker.bestVisible?.let {
-                return it
-            }
-
-            bestRotationTracker.bestInvisible?.let {
-                // if we found a point we can place a block on, on this face there is no need to look at the others
-                return it
-            }
-
+        // No early exit: any spot may still beat the best rotation found so far.
+        face.forEachSamplePoint(SURFACE_SAMPLE_SPACING) { spot ->
+            bestRotationTracker.considerSpot(
+                spot,
+                boxWithOffset,
+                eyes,
+                visibilityPredicate,
+                rangeSquared,
+                wallsRangeSquared,
+                spot,
+            )
+            true
         }
     }
-    return null
+
+    return bestRotationTracker.bestVisible ?: bestRotationTracker.bestInvisible
+}
+
+/**
+ * Samples all boxes that make up a shape and returns the globally best rotation across them.
+ */
+@Suppress("LongParameterList")
+internal fun raytraceBoxes(
+    eyes: Vec3,
+    boxes: Iterable<AABB>,
+    range: Double,
+    wallsRange: Double,
+    visibilityPredicate: VisibilityPredicate,
+    rotationPreference: RotationPreference,
+    futureTarget: AABB? = null,
+    prioritizeVisible: Boolean = true,
+): RotationWithVector? {
+    val rangeSquared = range * range
+    val wallsRangeSquared = wallsRange * wallsRange
+    val bestRotationTracker = futureTarget?.let {
+        PrePlaningTracker(rotationPreference, eyes, it, !prioritizeVisible)
+    } ?: BestRotationTracker(rotationPreference, !prioritizeVisible)
+
+    for (box in boxes) {
+        val preferredSpot = rotationPreference.getPreferredSpotOnBox(box, eyes, range)
+        bestRotationTracker.considerSpot(
+            preferredSpot,
+            box,
+            eyes,
+            visibilityPredicate,
+            rangeSquared,
+            wallsRangeSquared,
+            preferredSpot,
+        )
+
+        val nearestSpot = box.getNearestPoint(eyes)
+        bestRotationTracker.considerSpot(
+            nearestSpot,
+            box,
+            eyes,
+            visibilityPredicate,
+            rangeSquared,
+            wallsRangeSquared,
+            nearestSpot,
+        )
+
+        scanBoxPoints(eyes, box) { spot ->
+            bestRotationTracker.considerSpot(
+                spot,
+                box,
+                eyes,
+                visibilityPredicate,
+                rangeSquared,
+                wallsRangeSquared,
+                spot,
+            )
+        }
+    }
+
+    return bestRotationTracker.bestVisible ?: bestRotationTracker.bestInvisible
 }
 
 /**
@@ -306,62 +412,42 @@ fun raytraceBox(
     box: AABB,
     range: Double,
     wallsRange: Double,
-    visibilityPredicate: VisibilityPredicate = BoxVisibilityPredicate,
-    rotationPreference: RotationPreference = LeastDifferencePreference.LEAST_DISTANCE_TO_CURRENT_ROTATION,
+    visibilityPredicate: VisibilityPredicate = VisibilityPredicate.Outline,
+    rotationPreference: RotationPreference = LeastDifferencePreference.leastDifferenceToCurrentRotation(),
     futureTarget: AABB? = null,
     prioritizeVisible: Boolean = true
 ): RotationWithVector? {
     val rangeSquared = range * range
     val wallsRangeSquared = wallsRange * wallsRange
 
-    val preferredSpot = rotationPreference.getPreferredSpotOnBox(box, eyes, range)
-    val preferredSpotOnBox = box.firstHit(from = eyes, to = preferredSpot)
+    if (futureTarget == null) {
+        val preferredSpot = rotationPreference.getPreferredSpotOnBox(box, eyes, range)
+        val preferredSpotOnBox = box.firstHit(from = eyes, to = preferredSpot)
 
-    if (preferredSpotOnBox != null) {
-        val preferredSpotDistance = eyes.distanceToSqr(preferredSpotOnBox)
+        if (preferredSpotOnBox != null) {
+            val preferredSpotDistance = eyes.distanceToSqr(preferredSpotOnBox)
+            val visible = visibilityPredicate.isVisible(eyesPos = eyes, targetSpot = preferredSpotOnBox)
 
-        // If a pattern-generated spot is visible or its distance is within wall range, then return right here.
-        // No need to enter the loop when we already have a result.
-        val validCauseBelowWallsRange = preferredSpotDistance < wallsRangeSquared
-
-        val validCauseVisible = visibilityPredicate.isVisible(eyesPos = eyes, targetSpot = preferredSpotOnBox)
-
-        if (validCauseBelowWallsRange || validCauseVisible && preferredSpotDistance < rangeSquared) {
-            return RotationWithVector(Rotation.lookingAt(point = preferredSpot, from = eyes), preferredSpot)
+            // Fast-path only applies when we do not need to compare the ray against a future target.
+            if (isWithinAllowedRange(preferredSpotDistance, visible, rangeSquared, wallsRangeSquared)) {
+                return RotationWithVector(
+                    Rotation.lookingAt(point = preferredSpotOnBox, from = eyes),
+                    preferredSpotOnBox
+                )
+            }
         }
     }
 
-    val bestRotationTracker = futureTarget?.let {
-        PrePlaningTracker(rotationPreference, it, !prioritizeVisible)
-    } ?: BestRotationTracker(rotationPreference, !prioritizeVisible)
-
-    // There are some spots that loops cannot detect, therefore this is used
-    // since it finds the nearest spot within the requested range.
-    val nearestSpot = box.getNearestPoint(eyes)
-
-    bestRotationTracker.considerSpot(
-        preferredSpot,
-        box,
-        eyes,
-        visibilityPredicate,
-        rangeSquared,
-        wallsRangeSquared,
-        nearestSpot,
+    return raytraceBoxes(
+        eyes = eyes,
+        boxes = listOf(box),
+        range = range,
+        wallsRange = wallsRange,
+        visibilityPredicate = visibilityPredicate,
+        rotationPreference = rotationPreference,
+        futureTarget = futureTarget,
+        prioritizeVisible = prioritizeVisible,
     )
-
-    scanBoxPoints(eyes, box) { spot ->
-        bestRotationTracker.considerSpot(
-            spot,
-            box,
-            eyes,
-            visibilityPredicate,
-            rangeSquared,
-            wallsRangeSquared,
-            spot,
-        )
-    }
-
-    return bestRotationTracker.bestVisible ?: bestRotationTracker.bestInvisible
 }
 
 @Suppress("detekt:complexity.LongParameterList")
@@ -372,18 +458,18 @@ private fun BestRotationTracker.considerSpot(
     visibilityPredicate: VisibilityPredicate,
     rangeSquared: Double,
     wallsRangeSquared: Double,
-    spot: Vec3
+    spot: Vec3,
 ) {
     // Elongate the line so we have no issues with fp-precision
-    val raycastTarget = (preferredSpot - eyes) * 2.0 + eyes
+    val raycastTarget = eyes.fma(2.0, preferredSpot - eyes)
 
     val spotOnBox = box.firstHit(eyes, raycastTarget) ?: return
     val distSq = eyes.distanceToSqr(spotOnBox)
 
     val visible = visibilityPredicate.isVisible(eyes, spotOnBox)
 
-    // Is either spot visible or distance within wall range?
-    if ((!visible || distSq >= rangeSquared) && distSq >= wallsRangeSquared) {
+    // Visible points must satisfy the normal range; hidden points may still use the wall range fallback.
+    if (!isWithinAllowedRange(distSq, visible, rangeSquared, wallsRangeSquared)) {
         return
     }
 
@@ -392,12 +478,27 @@ private fun BestRotationTracker.considerSpot(
     considerRotation(RotationWithVector(rotation, spot), visible)
 }
 
+private fun isWithinAllowedRange(
+    distanceSquared: Double,
+    visible: Boolean,
+    rangeSquared: Double,
+    wallsRangeSquared: Double,
+): Boolean = distanceSquared < (if (visible) rangeSquared else wallsRangeSquared)
+
 /**
- * Determines if the player is able to see a [AABB].
+ * Determines if the player is able to see a [AABB], testing up to [maxPoints] points of it.
  *
  * Will return `true` if the player is inside the [box].
  */
-fun canSeeBox(eyes: Vec3, box: AABB, range: Double, wallsRange: Double, expectedTarget: BlockPos? = null): Boolean {
+@Suppress("LongParameterList")
+fun canSeeBox(
+    eyes: Vec3,
+    box: AABB,
+    range: Double,
+    wallsRange: Double,
+    expectedTarget: BlockPos? = null,
+    maxPoints: Int = 256,
+): Boolean {
     if (box.contains(eyes)) {
         return true
     }
@@ -405,7 +506,7 @@ fun canSeeBox(eyes: Vec3, box: AABB, range: Double, wallsRange: Double, expected
     val rangeSquared = range * range
     val wallsRangeSquared = wallsRange * wallsRange
 
-    scanBoxPoints(eyes, box) { posInBox ->
+    scanBoxPoints(eyes, box, maxPoints) { posInBox ->
         // skip because of out of range
         val distance = eyes.distanceToSqr(posInBox)
 
@@ -416,9 +517,9 @@ fun canSeeBox(eyes: Vec3, box: AABB, range: Double, wallsRange: Double, expected
         // check if the target is visible to eyes
         val visible =
             if (expectedTarget != null) {
-                facingBlock(eyes, posInBox, expectedTarget)
+                player.isFacingBlock(eyes, posInBox, expectedTarget)
             } else {
-                canSeePointFrom(eyes, posInBox)
+                hasLineOfSight(eyes, posInBox)
             }
 
         // skip because not visible in range
@@ -435,20 +536,22 @@ fun canSeeBox(eyes: Vec3, box: AABB, range: Double, wallsRange: Double, expected
 private inline fun scanBoxPoints(
     eyes: Vec3,
     box: AABB,
+    maxPoints: Int = 256,
     fn: (Vec3) -> Unit,
 ) {
-    val isOutsideBox = projectPointsOnBox(eyes, box, maxPoints = 256, fn)
+    if (projectPointsOnBox(eyes, box, maxPoints, fn)) {
+        return
+    }
 
-    // We cannot project points on something if we are inside the hitbox
-    if (!isOutsideBox) {
-        range(ITERATION_PROPORTIONS, ITERATION_PROPORTIONS, ITERATION_PROPORTIONS) { x, y, z ->
-            val vec3 = Vec3(
-                box.minX + box.xsize * x,
-                box.minY + box.ysize * y,
-                box.minZ + box.zsize * z,
-            )
+    // Inside the hitbox: walk the surface instead. Points inside the box cannot tell us anything the surface
+    // does not, because the surface is where a ray from the eye first meets the box.
+    for (direction in Direction.entries) {
+        val face = AlignedFace.get(direction, box)
+        val spacing = max(SURFACE_SAMPLE_SPACING, sqrt(face.area / MAX_POINTS_PER_FACE))
 
-            fn(vec3)
+        face.forEachSamplePoint(spacing) { point ->
+            fn(point)
+            true
         }
     }
 }
@@ -462,7 +565,7 @@ fun raytraceUpperBlockSide(
     range: Double,
     wallsRange: Double,
     expectedTarget: BlockPos,
-    rotationPreference: RotationPreference = LeastDifferencePreference.LEAST_DISTANCE_TO_CURRENT_ROTATION,
+    rotationPreference: RotationPreference = LeastDifferencePreference.leastDifferenceToCurrentRotation(),
     rotationsNotToMatch: Collection<Rotation>? = null
 ): RotationWithVector? {
     val rangeSquared = range * range
@@ -473,30 +576,31 @@ fun raytraceUpperBlockSide(
     val bestRotationTracker = BestRotationTracker(rotationPreference)
 
     val proportions = rotationsNotToMatch?.let { ITERATION_PROPORTIONS_PRECISE } ?: ITERATION_PROPORTIONS
-    range(proportions, proportions) { x, z ->
-        val vec3 = vec3d.add(x, 0.9, z)
+    val topFace = AlignedFace(
+        vec3d.add(0.0, 0.9, 0.0),
+        vec3d.add(1.0, 0.9, 1.0),
+    )
 
-        // skip because of out of range
+    topFace.forEachSamplePoint(proportions) { vec3 ->
         val distance = eyes.distanceToSqr(vec3)
 
         if (distance > rangeSquared) {
-            return@range
+            return@forEachSamplePoint true
         }
 
-        // check if target is visible to eyes
-        val visible = facingBlock(eyes, vec3, expectedTarget, Direction.UP)
+        val visible = player.isFacingBlock(eyes, vec3, expectedTarget, Direction.UP)
 
-        // skip because not visible in range
         if (!visible && distance > wallsRangeSquared) {
-            return@range
+            return@forEachSamplePoint true
         }
 
         val rotation = Rotation.lookingAt(point = vec3, from = eyes)
         if (rotationsNotToMatch != null && rotation in rotationsNotToMatch) {
-            return@range
+            return@forEachSamplePoint true
         }
 
         bestRotationTracker.considerRotation(RotationWithVector(rotation, vec3), visible)
+        true
     }
 
     return bestRotationTracker.bestVisible ?: bestRotationTracker.bestInvisible
@@ -535,11 +639,7 @@ fun findClosestPointOnBlockInLineWithCrystal(
     )
 
     mc.execute {
-        ModuleDebug.debugGeometry(
-            ModuleCrystalAura,
-            "predictedCrystal",
-            ModuleDebug.DebuggedBox(predictedCrystal, Color4b.RED.fade(0.4f))
-        )
+        ModuleCrystalAura.debugGeometry("predictedCrystal") { DebuggedBox(predictedCrystal, Color4b.RED.fade(0.4f)) }
     }
 
     checkCurrentRotation(range, wallsRange, expectedTarget, predictedCrystal, eyes)?.let { return it }
@@ -548,46 +648,44 @@ fun findClosestPointOnBlockInLineWithCrystal(
     val wallsRangeSquared = wallsRange.sq()
     val blockBB = FULL_BOX.move(expectedTarget)
 
-    val vec = expectedTarget.center
-    Direction.entries.forEach {
-        val vec3d = vec.relative(it, 0.5)
+    for (direction in Direction.entries) {
+        val face = AlignedFace.get(direction, blockBB)
 
-        val coordinate = it.axis.choose(eyes.x, eyes.y, eyes.z)
-        if (notFacingAway && !blockBB.contains(eyes) && when (it) {
-            Direction.NORTH, Direction.WEST, Direction.DOWN -> coordinate > blockBB.min(it.axis)
-            Direction.SOUTH, Direction.EAST, Direction.UP -> coordinate < blockBB.max(it.axis)
-        }) {
-            return@forEach
+        val coordinate = eyes[direction.axis]
+        if (notFacingAway && !blockBB.contains(eyes) && when (direction.axisDirection) {
+                Direction.AxisDirection.NEGATIVE -> coordinate > blockBB.min(direction.axis)
+                Direction.AxisDirection.POSITIVE -> coordinate < blockBB.max(direction.axis)
+            }) {
+            continue
         }
 
-        range(-0.45..0.45 step 0.05, -0.45..0.45 step 0.05) { x, y ->
-            val vec3 = pointOnSide(it, x, y, vec3d)
-
+        face.forEachSamplePoint(ITERATION_PROPORTIONS_PRECISE) { vec3 ->
             val intersects = predictedCrystal.isHitByLine(eyes, vec3)
             if (bestIntersects && !intersects) {
-                return@range
+                return@forEachSamplePoint true
             }
 
             val distance = eyes.distanceToSqr(vec3)
 
             // skip if out of range or the current best is closer
             if (distance > rangeSquared || bestDistance <= distance && (!intersects || bestIntersects)) {
-                return@range
+                return@forEachSamplePoint true
             }
 
             // skip because not visible in range
-            if (distance > wallsRangeSquared && !facingBlock(eyes, vec3, expectedTarget, it)) {
-                return@range
+            if (distance > wallsRangeSquared && !player.isFacingBlock(eyes, vec3, expectedTarget, direction)) {
+                return@forEachSamplePoint true
             }
 
             val rotation = Rotation.lookingAt(point = vec3, from = eyes)
             if (rotationsNotToMatch != null && rotation in rotationsNotToMatch) {
-                return@range
+                return@forEachSamplePoint true
             }
 
-            best = RotationWithVector(rotation, vec3) to it
+            best = RotationWithVector(rotation, vec3) to direction
             bestDistance = distance
             bestIntersects = intersects
+            true
         }
     }
 
@@ -601,23 +699,15 @@ private fun checkCurrentRotation(
     predictedCrystal: AABB,
     eyes: Vec3
 ): Pair<RotationWithVector, Direction>? {
-    val currentHit = raytraceBlock(
-        max(range, wallsRange),
-        RotationManager.serverRotation,
-        expectedTarget,
-        expectedTarget.getState()!!
-    )
-
-    if (currentHit == null || currentHit.type != HitResult.Type.BLOCK || currentHit.blockPos != expectedTarget) {
-        return null
-    }
+    val currentHit = raytraceBlock(max(range, wallsRange), RotationManager.serverRotation, expectedTarget)
+        ?: return null
 
     val pos = currentHit.location
     val intersects = predictedCrystal.isHitByLine(eyes, pos)
     val distance = eyes.distanceToSqr(pos)
 
     val visibleThroughWalls = distance <= wallsRange.sq() ||
-        facingBlock(eyes, pos, expectedTarget, currentHit.direction)
+        player.isFacingBlock(eyes, pos, expectedTarget, currentHit.direction)
 
     if (intersects && distance <= range.sq() && visibleThroughWalls) {
         val rotation = Rotation.lookingAt(point = pos, from = eyes)
@@ -625,12 +715,4 @@ private fun checkCurrentRotation(
     }
 
     return null
-}
-
-private fun pointOnSide(side: Direction, x: Double, y: Double, vec: Vec3): Vec3 {
-    return when (side) {
-        Direction.DOWN, Direction.UP -> vec.add(x, 0.0, y)
-        Direction.NORTH, Direction.SOUTH -> vec.add(x, y, 0.0)
-        Direction.WEST, Direction.EAST -> vec.add(0.0, x, y)
-    }
 }

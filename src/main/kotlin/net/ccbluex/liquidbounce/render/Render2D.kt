@@ -21,69 +21,105 @@
 
 package net.ccbluex.liquidbounce.render
 
-import com.mojang.blaze3d.pipeline.RenderPipeline
-import net.ccbluex.liquidbounce.render.engine.font.BoundingBox2f
+import com.mojang.renderpearl.api.pipeline.RenderPipeline
+import it.unimi.dsi.fastutil.floats.Float2IntFunction
+import net.ccbluex.liquidbounce.features.addon.AddonApi
+import net.ccbluex.liquidbounce.render.engine.type.BoundingBox2f
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.utils.client.ceilToInt
-import net.ccbluex.liquidbounce.utils.client.floorToInt
+import net.ccbluex.liquidbounce.render.gui.GuiCircleLutAtlas
+import net.ccbluex.liquidbounce.utils.client.mc
+import net.ccbluex.liquidbounce.utils.math.ceilToInt
+import net.ccbluex.liquidbounce.utils.math.floorToInt
 import net.ccbluex.liquidbounce.utils.collection.Pools
-import net.ccbluex.liquidbounce.utils.render.LambdaSimpleGuiElementRenderState
-import net.ccbluex.liquidbounce.utils.render.LineGuiElementRenderState
-import net.ccbluex.liquidbounce.utils.render.QuadGuiElementRenderState
-import net.ccbluex.liquidbounce.utils.render.TexQuadGuiElementRenderState
-import net.ccbluex.liquidbounce.utils.render.TriangleGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.ArrowGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.CircleGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.LambdaSimpleGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.LineGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.QuadGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.RoundedRectGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.TexQuadGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.TriangleGuiElementRenderState
 import net.ccbluex.liquidbounce.utils.render.VerticesSetupHandler
-import net.minecraft.client.gui.GuiGraphics
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.navigation.ScreenRectangle
 import net.minecraft.client.gui.render.TextureSetup
-import net.minecraft.client.gui.render.state.BlitRenderState
 import net.minecraft.client.renderer.RenderPipelines
+import net.minecraft.client.renderer.state.gui.BlitRenderState
 import net.minecraft.world.phys.Vec2
 import org.joml.Matrix3x2f
 import org.joml.Matrix3x2fStack
+import org.joml.Matrix3x2fc
+import org.joml.Vector2f
+import kotlin.contracts.ExperimentalContracts
+import kotlin.contracts.InvocationKind
+import kotlin.contracts.contract
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+private val LEFT_TOP = Vector2f()
+private val RIGHT_TOP = Vector2f()
+private val LEFT_BOTTOM = Vector2f()
+private val RIGHT_BOTTOM = Vector2f()
 
 /**
  * Primitive version of [ScreenRectangle.transformMaxBounds]
  */
-private fun Matrix3x2f.transformEachVertex(
-    sameAxis: Int, otherAxis: Int, width: Int, height: Int,
+@PublishedApi
+internal fun Matrix3x2fc.transformMaxBounds(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
 ): ScreenRectangle {
-    val left = sameAxis
-    val right = sameAxis + width
-    val top = otherAxis
-    val bottom = otherAxis + height
+    val v1 = transformPosition(left, top, LEFT_TOP)
+    val v2 = transformPosition(right, top, RIGHT_TOP)
+    val v3 = transformPosition(left, bottom, LEFT_BOTTOM)
+    val v4 = transformPosition(right, bottom, RIGHT_BOTTOM)
+    val minX = minOf(v1.x, minOf(v3.x, v2.x, v4.x))
+    val maxX = maxOf(v1.x, maxOf(v3.x, v2.x, v4.x))
+    val minY = minOf(v1.y, minOf(v3.y, v2.y, v4.y))
+    val maxY = maxOf(v1.y, maxOf(v3.y, v2.y, v4.y))
+    return ScreenRectangle(
+        minX.floorToInt(),
+        minY.floorToInt(),
+        (maxX - minX).ceilToInt(),
+        (maxY - minY).ceilToInt(),
+    )
+}
 
-    val vector2f = transformPosition(left.toFloat(), top.toFloat(), Pools.Vec2f.borrow())
-    val vector2f2 = transformPosition(right.toFloat(), top.toFloat(), Pools.Vec2f.borrow())
-    val vector2f3 = transformPosition(left.toFloat(), bottom.toFloat(), Pools.Vec2f.borrow())
-    val vector2f4 = transformPosition(right.toFloat(), bottom.toFloat(), Pools.Vec2f.borrow())
-    val f = minOf(vector2f.x, vector2f3.x, vector2f2.x, vector2f4.x)
-    val g = maxOf(vector2f.x, vector2f3.x, vector2f2.x, vector2f4.x)
-    val h = minOf(vector2f.y, vector2f3.y, vector2f2.y, vector2f4.y)
-    val i = maxOf(vector2f.y, vector2f3.y, vector2f2.y, vector2f4.y)
-    Pools.Vec2f.recycle(vector2f)
-    Pools.Vec2f.recycle(vector2f2)
-    Pools.Vec2f.recycle(vector2f3)
-    Pools.Vec2f.recycle(vector2f4)
-    return ScreenRectangle(f.floorToInt(), h.floorToInt(), (g - f).ceilToInt(), (i - h).ceilToInt())
+val ScreenRectangle.isEmpty: Boolean
+    get() = width == 0 || height == 0
+
+@OptIn(ExperimentalContracts::class)
+inline fun ScreenRectangle.ifEmpty(defaultValue: () -> ScreenRectangle): ScreenRectangle {
+    contract {
+        callsInPlace(defaultValue, InvocationKind.AT_MOST_ONCE)
+    }
+    return if (isEmpty) defaultValue() else this
 }
 
 /**
- * @see net.minecraft.client.gui.render.state.ColoredRectangleRenderState.getBounds
+ * @see net.minecraft.client.renderer.state.gui.ColoredRectangleRenderState.getBounds
  */
-fun GuiGraphics.createBounds(x: Float, y: Float, w: Float, h: Float): ScreenRectangle {
-//    val rect = ScreenRect(x.floorToInt(), y.floorToInt(), w.ceilToInt(), h.ceilToInt())
-//        .transformEachVertex(this.matrices)
-    val rect = this.pose().transformEachVertex(
-        x.floorToInt(), y.floorToInt(), w.ceilToInt(), h.ceilToInt()
-    )
-    return this.scissorStack.peek()?.intersection(rect) ?: rect
+fun GuiGraphicsExtractor.getBounds(left: Float, top: Float, right: Float, bottom: Float): ScreenRectangle? {
+    val rect = this.pose().transformMaxBounds(left, top, right, bottom)
+    val scissor = this.scissorStack.peek() ?: return rect
+    return scissor.intersection(rect)
 }
 
-fun GuiGraphics.createBounds(box: BoundingBox2f): ScreenRectangle =
-    createBounds(box.xMin, box.yMin, box.width, box.height)
+/**
+ * @see net.minecraft.client.renderer.state.gui.ColoredRectangleRenderState.getBounds
+ */
+fun GuiGraphicsExtractor.getBoundsXYWH(x: Float, y: Float, w: Float, h: Float): ScreenRectangle? {
+    return getBounds(x, y, x + w, y + h)
+}
 
-inline fun GuiGraphics.copyPose(): Matrix3x2f = Pools.Mat3x2f.borrow().set(this.pose())
+fun GuiGraphicsExtractor.getBounds(box: BoundingBox2f): ScreenRectangle? =
+    getBounds(box.xMin, box.yMin, box.xMax, box.yMax)
+
+inline fun GuiGraphicsExtractor.copyPosePooled(): Matrix3x2f = Pools.Mat3x2f.borrow().set(this.pose())
+
+inline fun GuiGraphicsExtractor.copyPose(): Matrix3x2f = Matrix3x2f(this.pose())
 
 inline fun Matrix3x2fStack.withPush(block: Matrix3x2fStack.() -> Unit) {
     pushMatrix()
@@ -94,7 +130,11 @@ inline fun Matrix3x2fStack.withPush(block: Matrix3x2fStack.() -> Unit) {
     }
 }
 
-inline fun GuiGraphics.ScissorStack.withPush(rect: ScreenRectangle, block: GuiGraphics.ScissorStack.() -> Unit) {
+inline fun GuiGraphicsExtractor.ScissorStack.withPush(
+    rect: ScreenRectangle,
+    block: GuiGraphicsExtractor.ScissorStack.() -> Unit,
+) {
+    if (rect.width <= 0 || rect.height <= 0) return
     push(rect)
     try {
         block()
@@ -103,42 +143,52 @@ inline fun GuiGraphics.ScissorStack.withPush(rect: ScreenRectangle, block: GuiGr
     }
 }
 
-inline fun GuiGraphics.drawCustomElement(
+/**
+ * Runs [block] clipped to the rectangle from ([left], [top]) to ([right], [bottom]) in the current pose,
+ * or not at all when the rectangle covers no pixel.
+ */
+inline fun GuiGraphicsExtractor.withScissor(left: Float, top: Float, right: Float, bottom: Float, block: () -> Unit) {
+    scissorStack.withPush(pose().transformMaxBounds(left, top, right, bottom)) { block() }
+}
+
+inline fun GuiGraphicsExtractor.drawCustomElement(
     pipeline: RenderPipeline = RenderPipelines.GUI, // PosColor + QUADS
     textureSetup: TextureSetup = TextureSetup.noTexture(),
     scissorArea: ScreenRectangle? = this.scissorStack.peek(),
     bounds: ScreenRectangle? = null,
     verticesSetupHandler: VerticesSetupHandler,
-) = this.guiRenderState.submitGuiElement(
+) = this.guiRenderState.addGuiElement(
     LambdaSimpleGuiElementRenderState(
         pipeline,
         textureSetup,
-        copyPose(),
+        copyPosePooled(),
         scissorArea,
         bounds,
         verticesSetupHandler
     )
 )
 
-fun GuiGraphics.drawLines(
+fun GuiGraphicsExtractor.drawLines(
     points: FloatArray,
     argb: Int,
-    bounds: ScreenRectangle,
+    bounds: ScreenRectangle?,
     cull: Boolean = true,
 ) {
-    this.guiRenderState.submitGuiElement(
+    this.guiRenderState.addGuiElement(
         LineGuiElementRenderState(
             points,
             argb,
             ClientRenderPipelines.GUI.lines(cull),
-            copyPose(),
+            copyPosePooled(),
             this.scissorStack.peek(),
             bounds,
         )
     )
 }
 
-fun GuiGraphics.drawQuad(
+@AddonApi
+@JvmOverloads
+fun GuiGraphicsExtractor.drawQuad(
     x1: Float,
     y1: Float,
     x2: Float,
@@ -151,24 +201,24 @@ fun GuiGraphics.drawQuad(
     val x21 = maxOf(x1, x2)
     val y21 = maxOf(y1, y2)
 
-    val bounds = createBounds(x11, y11, x21 - x11, y21 - y11)
+    val bounds = getBounds(x11, y11, x21, y21)
 
     if (fillColor != null && !fillColor.isTransparent) {
-        this.guiRenderState.submitGuiElement(
+        this.guiRenderState.addGuiElement(
             QuadGuiElementRenderState(
                 x11,
                 y11,
                 x21,
                 y21,
-                fillColor.toARGB(),
-                copyPose(),
+                fillColor.argb,
+                copyPosePooled(),
                 this.scissorStack.peek(),
                 bounds,
             )
         )
     }
     if (outlineColor != null && !outlineColor.isTransparent) {
-        val argb = outlineColor.toARGB()
+        val argb = outlineColor.argb
 
         drawLines(
             floatArrayOf(
@@ -188,21 +238,75 @@ fun GuiGraphics.drawQuad(
 }
 
 /**
- * Float version of [GuiGraphics.drawHorizontalLine]
+ * @param fillBottomColor Color at the bottom edge of the [fillColor], interpolated over the height. `null` keeps
+ * the fill solid.
  */
-fun GuiGraphics.drawHorizontalLine(x1: Float, x2: Float, y: Float, thickness: Float, color: Color4b) {
+@Suppress("LongParameterList")
+fun GuiGraphicsExtractor.drawRoundedRect(
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    radius: Float,
+    fillColor: Color4b? = Color4b.TRANSPARENT,
+    fillBottomColor: Color4b? = null,
+    outlineColor: Color4b? = Color4b.TRANSPARENT,
+    outlineWidth: Float = 1.0f,
+) {
+    val x11 = minOf(x1, x2)
+    val y11 = minOf(y1, y2)
+    val x21 = maxOf(x1, x2)
+    val y21 = maxOf(y1, y2)
+
+    val fill = fillColor ?: Color4b.TRANSPARENT
+    val outline = outlineColor ?: Color4b.TRANSPARENT
+    if (fill.isTransparent && (outline.isTransparent || outlineWidth <= 0.0f)) {
+        return
+    }
+
+    this.guiRenderState.addGuiElement(
+        RoundedRectGuiElementRenderState(
+            x11,
+            y11,
+            x21,
+            y21,
+            radius.coerceAtLeast(0.0f),
+            fill.argb,
+            (fillBottomColor ?: fill).argb,
+            outline.argb,
+            outlineWidth.coerceAtLeast(0.0f),
+            copyPosePooled(),
+            this.scissorStack.peek(),
+            getBounds(x11, y11, x21, y21),
+        )
+    )
+}
+
+inline fun GuiGraphicsExtractor.drawQuadXYWH(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    fillColor: Color4b? = Color4b.TRANSPARENT,
+    outlineColor: Color4b? = Color4b.TRANSPARENT,
+) = drawQuad(x, y, x + w, y + h, fillColor, outlineColor)
+
+/**
+ * Float version of [GuiGraphicsExtractor.drawHorizontalLine]
+ */
+fun GuiGraphicsExtractor.drawHorizontalLine(x1: Float, x2: Float, y: Float, thickness: Float, color: Color4b) {
     this.drawQuad(x1, y, x2, y + thickness, color)
 }
 
 /**
- * Float version of [GuiGraphics.drawVerticalLine]
+ * Float version of [GuiGraphicsExtractor.drawVerticalLine]
  */
-fun GuiGraphics.drawVerticalLine(x: Float, y1: Float, y2: Float, thickness: Float, color: Color4b) {
+fun GuiGraphicsExtractor.drawVerticalLine(x: Float, y1: Float, y2: Float, thickness: Float, color: Color4b) {
     this.drawQuad(x, y1, x + thickness, y2, color)
 }
 
 @Suppress("LongParameterList")
-fun GuiGraphics.drawTriangle(
+fun GuiGraphicsExtractor.drawTriangle(
     x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float,
     fillColor: Color4b? = Color4b.TRANSPARENT,
     outlineColor: Color4b? = Color4b.TRANSPARENT,
@@ -212,15 +316,15 @@ fun GuiGraphics.drawTriangle(
     val minY = minOf(y0, y1, y2)
     val maxX = maxOf(x0, x1, x2)
     val maxY = maxOf(y0, y1, y2)
-    val bounds = createBounds(minX, minY, maxX - minX, maxY - minY)
+    val bounds = getBounds(minX, minY, maxX, maxY)
 
     if (fillColor != null && !fillColor.isTransparent) {
-        this.guiRenderState.submitGuiElement(
+        this.guiRenderState.addGuiElement(
             TriangleGuiElementRenderState(
                 x0, y0, x1, y1, x2, y2,
-                fillColor.toARGB(),
+                fillColor.argb,
                 ClientRenderPipelines.GUI.triangles(cull),
-                copyPose(),
+                copyPosePooled(),
                 this.scissorStack.peek(),
                 bounds,
             )
@@ -237,13 +341,37 @@ fun GuiGraphics.drawTriangle(
                 x2, y2,
                 x0, y0,
             ),
-            outlineColor.toARGB(),
+            outlineColor.argb,
             bounds,
         )
     }
 }
 
-fun GuiGraphics.drawTriangle(
+/**
+ * Fills the anti-aliased arrow whose base is centred on the local origin, whose tip is at `(0, [height])` and whose
+ * tail is notched [notch] deep along the local Y axis.
+ */
+fun GuiGraphicsExtractor.drawArrow(width: Float, height: Float, notch: Float, color: Color4b) {
+    // A notch reaching the tip leaves no area, and would give the shader a zero length edge.
+    if (width <= 0.0F || height <= 0.0F || notch >= height || color.isTransparent) {
+        return
+    }
+
+    val halfWidth = width * 0.5F
+    this.guiRenderState.addGuiElement(
+        ArrowGuiElementRenderState(
+            halfWidth,
+            height,
+            notch.coerceAtLeast(0.0F),
+            color.argb,
+            copyPosePooled(),
+            this.scissorStack.peek(),
+            getBounds(-halfWidth, 0.0F, halfWidth, height),
+        )
+    )
+}
+
+fun GuiGraphicsExtractor.drawTriangle(
     p1: Vec2, p2: Vec2, p3: Vec2,
     fillColor: Color4b? = Color4b.TRANSPARENT,
     outlineColor: Color4b? = Color4b.TRANSPARENT,
@@ -253,7 +381,7 @@ fun GuiGraphics.drawTriangle(
 )
 
 @Suppress("LongParameterList")
-inline fun GuiGraphics.drawGlyphOnCurrentLayer(
+inline fun GuiGraphicsExtractor.drawTexQuad(
     textureSetup: TextureSetup,
     x0: Float,
     y0: Float,
@@ -266,7 +394,7 @@ inline fun GuiGraphics.drawGlyphOnCurrentLayer(
     argb: Int = -1,
     pipeline: RenderPipeline = RenderPipelines.GUI_TEXTURED,
 ) {
-    this.guiRenderState.submitGlyphToCurrentLayer(
+    this.guiRenderState.addGuiElement(
         TexQuadGuiElementRenderState(
             x0,
             y0,
@@ -279,49 +407,15 @@ inline fun GuiGraphics.drawGlyphOnCurrentLayer(
             argb,
             pipeline,
             textureSetup,
-            copyPose(),
+            copyPosePooled(),
             this.scissorStack.peek(),
-            createBounds(x0, y0, x1 - x0, y1 - y0),
+            getBounds(x0, y0, x1, y1),
         )
     )
 }
 
 @Suppress("LongParameterList")
-inline fun GuiGraphics.drawTexQuad(
-    textureSetup: TextureSetup,
-    x0: Float,
-    y0: Float,
-    x1: Float,
-    y1: Float,
-    u1: Float = 0f,
-    v1: Float = 0f,
-    u2: Float = 1f,
-    v2: Float = 1f,
-    argb: Int = -1,
-    pipeline: RenderPipeline = RenderPipelines.GUI_TEXTURED,
-) {
-    this.guiRenderState.submitGuiElement(
-        TexQuadGuiElementRenderState(
-            x0,
-            y0,
-            x1,
-            y1,
-            u1,
-            v1,
-            u2,
-            v2,
-            argb,
-            pipeline,
-            textureSetup,
-            copyPose(),
-            this.scissorStack.peek(),
-            createBounds(x0, y0, x1 - x0, y1 - y0),
-        )
-    )
-}
-
-@Suppress("LongParameterList")
-inline fun GuiGraphics.drawBlitOnCurrentLayer(
+inline fun GuiGraphicsExtractor.drawBlitOnCurrentLayer(
     textureSetup: TextureSetup,
     x0: Int,
     y0: Int,
@@ -334,7 +428,7 @@ inline fun GuiGraphics.drawBlitOnCurrentLayer(
     argb: Int = -1,
     pipeline: RenderPipeline = RenderPipelines.GUI_TEXTURED,
 ) {
-    this.guiRenderState.submitBlitToCurrentLayer(
+    this.guiRenderState.addBlitToCurrentLayer(
         BlitRenderState(
             pipeline,
             textureSetup,
@@ -349,7 +443,153 @@ inline fun GuiGraphics.drawBlitOnCurrentLayer(
             v2,
             argb,
             this.scissorStack.peek(),
-            createBounds(x0.toFloat(), y0.toFloat(), (x1 - x0).toFloat(), (y1 - y0).toFloat()),
+            null,
         )
     )
 }
+
+fun GuiGraphicsExtractor.drawCircle(
+    x: Float,
+    y: Float,
+    radius: Float,
+    innerRadius: Float = 0f,
+    colorGetter: Float2IntFunction = Float2IntFunction { Color4b.WHITE.argb },
+) {
+    if (radius <= 0f) {
+        return
+    }
+
+    val lut = GuiCircleLutAtlas.allocate(colorGetter)
+    val innerRatio = (innerRadius / radius).coerceIn(0f, 1f)
+    val bounds = getBoundsXYWH(x - radius, y - radius, radius * 2, radius * 2)
+
+    this.guiRenderState.addGuiElement(
+        CircleGuiElementRenderState(
+            x,
+            y,
+            radius,
+            innerRatio,
+            lut.row,
+            ClientRenderPipelines.GUI.circleLut(),
+            lut.textureSetup,
+            copyPosePooled(),
+            this.scissorStack.peek(),
+            bounds
+        )
+    )
+}
+
+/**
+ * Fills the convex polygon of the first [count] points (x, y pairs) of [points] around ([centerX], [centerY]),
+ * with edges faded over one framebuffer pixel. Uses only vanilla shaders, so it also works during the first
+ * loading overlay.
+ */
+fun GuiGraphicsExtractor.drawConvexPolygon(
+    centerX: Float,
+    centerY: Float,
+    points: FloatArray,
+    count: Int,
+    argb: Int,
+) {
+    // Per corner (inner x, inner y, outer x, outer y); the element keeps it until the GUI draws
+    val ring = FloatArray(count * 4)
+    val corners = distinctCorners(points, count, ring)
+    if (corners < 3) {
+        return
+    }
+
+    // Half a framebuffer pixel in the polygon's own units
+    val transform = pose()
+    val scale = sqrt(abs(transform.m00() * transform.m11() - transform.m01() * transform.m10())) * mc.window.guiScale
+    val half = if (scale > 0f) 0.5f / scale else 0f
+
+    putNormals(ring, corners, centerX, centerY)
+
+    var minX = Float.POSITIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    for (corner in 0 until corners) {
+        val index = corner * 4
+        val x = ring[index]
+        val y = ring[index + 1]
+        val normalX = ring[index + 2] * half
+        val normalY = ring[index + 3] * half
+        ring[index] = x - normalX
+        ring[index + 1] = y - normalY
+        ring[index + 2] = x + normalX
+        ring[index + 3] = y + normalY
+        minX = minOf(minX, x + normalX)
+        minY = minOf(minY, y + normalY)
+        maxX = maxOf(maxX, x + normalX)
+        maxY = maxOf(maxY, y + normalY)
+    }
+
+    val clear = argb and 0x00FFFFFF
+    drawCustomElement(ClientRenderPipelines.GUI.triangles(false), bounds = getBounds(minX, minY, maxX, maxY)) { pose ->
+        for (corner in 0 until corners) {
+            val a = corner * 4
+            val b = (corner + 1) % corners * 4
+            addVertexWith2DPose(pose, centerX, centerY).setColor(argb)
+            addVertexWith2DPose(pose, ring[a], ring[a + 1]).setColor(argb)
+            addVertexWith2DPose(pose, ring[b], ring[b + 1]).setColor(argb)
+
+            addVertexWith2DPose(pose, ring[a], ring[a + 1]).setColor(argb)
+            addVertexWith2DPose(pose, ring[a + 2], ring[a + 3]).setColor(clear)
+            addVertexWith2DPose(pose, ring[b + 2], ring[b + 3]).setColor(clear)
+            addVertexWith2DPose(pose, ring[a], ring[a + 1]).setColor(argb)
+            addVertexWith2DPose(pose, ring[b + 2], ring[b + 3]).setColor(clear)
+            addVertexWith2DPose(pose, ring[b], ring[b + 1]).setColor(argb)
+        }
+    }
+}
+
+/**
+ * Copies the first [count] points of [points] into the position slots of [ring] (4 floats per corner), leaving out
+ * points that repeat the one before, as the corners of a rect without rounding do; returns the number of corners.
+ */
+private fun distinctCorners(points: FloatArray, count: Int, ring: FloatArray): Int {
+    var corners = 0
+    for (index in 0 until count) {
+        val x = points[index * 2]
+        val y = points[index * 2 + 1]
+        if (corners == 0 || !ring.samePoint((corners - 1) * 4, x, y)) {
+            ring[corners * 4] = x
+            ring[corners * 4 + 1] = y
+            corners++
+        }
+    }
+    if (corners > 1 && ring.samePoint(0, ring[(corners - 1) * 4], ring[(corners - 1) * 4 + 1])) {
+        corners--
+    }
+    return corners
+}
+
+/**
+ * Puts each corner's outward bisector normal, away from ([centerX], [centerY]), into its outer slots of [ring],
+ * while the neighbours' positions are still in place.
+ */
+private fun putNormals(ring: FloatArray, corners: Int, centerX: Float, centerY: Float) {
+    for (corner in 0 until corners) {
+        val prev = (corner + corners - 1) % corners * 4
+        val next = (corner + 1) % corners * 4
+        var normalX = ring[next + 1] - ring[prev + 1]
+        var normalY = ring[prev] - ring[next]
+        val length = sqrt(normalX * normalX + normalY * normalY)
+        if (length > 0f) {
+            normalX /= length
+            normalY /= length
+        }
+        if (normalX * (ring[corner * 4] - centerX) + normalY * (ring[corner * 4 + 1] - centerY) < 0f) {
+            normalX = -normalX
+            normalY = -normalY
+        }
+        ring[corner * 4 + 2] = normalX
+        ring[corner * 4 + 3] = normalY
+    }
+}
+
+private fun FloatArray.samePoint(index: Int, x: Float, y: Float) =
+    abs(this[index] - x) < EPSILON && abs(this[index + 1] - y) < EPSILON
+
+private const val EPSILON = 1e-4f

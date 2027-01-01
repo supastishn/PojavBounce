@@ -19,8 +19,8 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.world.nuker.mode
 
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.event.waitTicks
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleBlink
@@ -32,11 +32,10 @@ import net.ccbluex.liquidbounce.features.module.modules.world.nuker.ModuleNuker.
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.core.Direction
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
-import net.minecraft.world.InteractionHand
 
-object InstantNukerMode : Choice("Instant") {
+object InstantNukerMode : Mode("Instant") {
 
-    override val parent: ChoiceConfigurable<Choice>
+    override val parent: ModeValueGroup<Mode>
         get() = mode
 
     private val range by float("Range", 5f, 1f..50f)
@@ -49,11 +48,11 @@ object InstantNukerMode : Choice("Instant") {
             return@tickHandler
         }
 
-        if (!ignoreOpenInventory && mc.screen is AbstractContainerScreen<*>) {
+        if (!ignoreOpenInventory && mc.gui.screen() is AbstractContainerScreen<*>) {
             return@tickHandler
         }
 
-        val targets = areaMode.activeChoice.lookupTargets(range, count = bps.random())
+        val targets = areaMode.activeMode.lookupTargets(range, limit = bps.random())
 
         if (targets.isEmpty()) {
             wasTarget = null
@@ -71,7 +70,7 @@ object InstantNukerMode : Choice("Instant") {
                 )
             }
 
-            swingMode.swing(InteractionHand.MAIN_HAND)
+            swingMode.attackSwing()
             wasTarget = pos
 
             if (!doNotStop) {

@@ -3,8 +3,8 @@
     import {fade} from "svelte/transition";
     import SwitchSetting from "./SwitchSetting.svelte";
     import GenericSetting from "../../../clickgui/setting/common/GenericSetting.svelte";
-    import {quintOut} from "svelte/easing";
     import {convertToSpacedString} from "../../../../theme/theme_config";
+    import {escapeLayer} from "../../../../integration/escape";
 
     interface Props {
         value: NesterSetting,
@@ -43,6 +43,9 @@
             expanded = false;
         }
     }
+
+    const layer = escapeLayer(() => expanded = false);
+    $effect(() => layer.setOpen(expanded));
 </script>
 
 <svelte:window on:click={handleWindowClick}/>
@@ -65,7 +68,7 @@
     </div>
 
     {#if expanded && value.value.length > 0}
-        <div class="nested-settings" transition:fade|global={{ duration: 200, easing: quintOut }}>
+        <div class="nested-settings" transition:fade|global={{ duration: 140 }}>
             {#each value.value as setting, i (setting.name)}
                 <GenericSetting {path} bind:setting={value.value[i]} on:change/>
             {/each}
@@ -74,10 +77,9 @@
 </div>
 
 <style lang="scss">
-  @use "../../../../colors.scss" as *;
 
   .configurable-title {
-    color: $menu-text-color;
+    color: var(--menu-text-color);
     font-size: 20px;
     font-weight: 500;
   }
@@ -96,7 +98,7 @@
       cursor: pointer;
 
       .header {
-        background-color: rgba($menu-base-color, .36);
+        background-color: var(--menu-wrapped-setting-header-background-color);
         padding: 20px;
         display: flex;
         column-gap: 20px;
@@ -112,7 +114,7 @@
     position: absolute;
     z-index: 1000;
     border-radius: 0 0 5px 5px;
-    background-color: rgba($menu-base-color, 0.9);
+    background-color: var(--menu-wrapped-setting-content-background-color);
     padding: 10px 13px;
     zoom: 1.5;
     width: 100%;

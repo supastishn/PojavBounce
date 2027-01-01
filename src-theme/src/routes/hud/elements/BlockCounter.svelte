@@ -3,10 +3,13 @@
     import {fly} from "svelte/transition";
     import {mapToColor} from "../../../util/color_utils";
     import {itemTextureUrl} from "../../../integration/rest";
+    import type {HudBlockCounterSettings} from "../components";
 
     export let settings: { [name: string]: any };
 
-    const cSettings = settings as HudBlockCounterSettings;
+    let cSettings: HudBlockCounterSettings;
+
+    $: cSettings = settings as HudBlockCounterSettings;
 
     let nextBlock: string | undefined = undefined;
     let count: number | undefined = undefined;
@@ -26,8 +29,8 @@
 </script>
 
 {#if count !== undefined}
-    <div class="counter" style="color: {mapToColor(count)}; flex-direction: {FLEX_DIRECTION[cSettings.iconPosition]}" in:fly={{ y: -5, duration: 200 }}
-         out:fly={{ y: -5, duration: 200 }}>
+    <div class="counter" style="color: {mapToColor(count)}; flex-direction: {FLEX_DIRECTION[cSettings.iconPosition]}" in:fly={{ y: -5, duration: 150 }}
+         out:fly={{ y: -5, duration: 150 }}>
         {#if nextBlock && cSettings.iconPosition !== "None"}
             <img class="icon" src={itemTextureUrl(nextBlock)} alt={nextBlock}/>
         {/if}
@@ -36,10 +39,9 @@
 {/if}
 
 <style lang="scss">
-  @use "../../../colors.scss" as *;
 
   .counter {
-    background-color: rgba($blockcounter-base-color, 0.68);
+    background-color: var(--blockcounter-background-color);
     border-radius: 5px;
     white-space: nowrap;
     padding: 5px 8px;

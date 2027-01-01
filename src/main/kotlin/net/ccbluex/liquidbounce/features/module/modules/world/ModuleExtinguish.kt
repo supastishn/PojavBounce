@@ -18,29 +18,24 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world
 
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
-import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.player.nofall.ModuleNoFall
-import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
-import net.ccbluex.liquidbounce.utils.aiming.utils.raycast
+import net.ccbluex.liquidbounce.utils.aiming.PostRotationExecutor
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
+import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.doPlacement
-import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockOffsetOptions
-import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTargetFindingOptions
-import net.ccbluex.liquidbounce.utils.block.targetfinding.CenterTargetPositionFactory
-import net.ccbluex.liquidbounce.utils.block.targetfinding.FaceHandlingOptions
+import net.ccbluex.liquidbounce.utils.block.liquid.TimedPickupTracker
+import net.ccbluex.liquidbounce.utils.block.liquid.planPlacementAtPos
 import net.ccbluex.liquidbounce.utils.block.targetfinding.PlacementPlan
-import net.ccbluex.liquidbounce.utils.block.targetfinding.PlayerLocationOnPlacement
-import net.ccbluex.liquidbounce.utils.block.targetfinding.findBestBlockPlacementTarget
+import net.ccbluex.liquidbounce.utils.block.targetfinding.verifyClick
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
 import net.ccbluex.liquidbounce.utils.entity.PlayerSimulationCache
+import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.findClosestSlot
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
@@ -60,7 +55,7 @@ object ModuleExtinguish: ClientModule("Extinguish", ModuleCategories.WORLD) {
     private val cooldown by float("Cooldown", 1.0F, 0.0F..20.0F, "s")
     private val notDuringCombat by boolean("NotDuringCombat", true)
 
-    private object Pickup : ToggleableConfigurable(ModuleExtinguish, "Pickup", true) {
+    private object Pickup : ToggleableValueGroup(ModuleExtinguish, "Pickup", true) {
         val pickupSpan by floatRange("PickupSpan", 0.1F..10.0F, 0.0F..20.0F, "s")
     }
 
@@ -68,17 +63,17 @@ object ModuleExtinguish: ClientModule("Extinguish", ModuleCategories.WORLD) {
         tree(Pickup)
     }
 
-    private var currentTarget: PlacementPlan? = null
-
-    private val rotationsConfigurable = tree(RotationsConfigurable(this))
+    private val rotations = tree(RotationsValueGroup(this))
 
     private val cooldownTimer = Chronometer()
-
-    private var lastExtinguishPos: BlockPos? = null
-    private val lastAttemptTimer = Chronometer()
+    private val pickupTracker = TimedPickupTracker(capacity = 1)
 
     override fun onEnabled() {
-        currentTarget = null
+        pickupTracker.clear()
+    }
+
+    override fun onDisabled() {
+        SilentHotbar.resetSlot(this)
     }
 
     @Suppress("unused")
@@ -88,40 +83,28 @@ object ModuleExtinguish: ClientModule("Extinguish", ModuleCategories.WORLD) {
             return@handler
         }
 
-        this.currentTarget = null
-
         val target = findAction() ?: return@handler
-
-        this.currentTarget = target
-
-        RotationManager.setRotationTarget(
-            target.placementTarget.rotation,
-            configurable = rotationsConfigurable,
-            priority = Priority.IMPORTANT_FOR_PLAYER_LIFE,
-            provider = ModuleNoFall
-        )
-    }
-
-    @Suppress("unused")
-    private val worldChangeHandler = handler<WorldChangeEvent> {
-        currentTarget = null
+        rotations.rotateTo(
+            target.placementTarget.rotation, Priority.IMPORTANT_FOR_PLAYER_LIFE, considerInventory = true
+        ) { going ->
+            PostRotationExecutor.useItem(ModuleExtinguish) { place(target, going) }
+            true
+        }
     }
 
     private fun findAction(): PlacementPlan? {
         val pickupSpanStart = (Pickup.pickupSpan.start * 1000.0F).toLong()
         val pickupSpanEnd = (Pickup.pickupSpan.endInclusive * 1000.0F).toLong()
 
-        if (lastExtinguishPos != null && lastAttemptTimer.hasElapsed(pickupSpanEnd)) {
-            lastExtinguishPos = null
-        }
+        pickupTracker.prune(pickupSpanEnd) { true }
 
         if (player.hasEffect(MobEffects.FIRE_RESISTANCE) || (notDuringCombat && CombatManager.isInCombat)) {
             return null
         }
 
-        val pickupPos = this.lastExtinguishPos
+        val pickupPos = pickupTracker.firstEligible(pickupSpanStart)
 
-        if (pickupPos != null && Pickup.enabled && this.lastAttemptTimer.hasElapsed(pickupSpanStart)) {
+        if (pickupPos != null && Pickup.enabled) {
             planPickup(pickupPos)?.let {
                 return it
             }
@@ -134,29 +117,27 @@ object ModuleExtinguish: ClientModule("Extinguish", ModuleCategories.WORLD) {
         return planExtinguishing()
     }
 
-    @Suppress("unused")
-    private val tickHandler = tickHandler {
-        val target = currentTarget ?: return@tickHandler
+    private fun place(target: PlacementPlan, rotation: Rotation) {
+        val rayTraceResult = target.placementTarget.verifyClick(rotation) ?: return
 
-        val rayTraceResult = raycast()
-
-        if (!target.doesCorrespondTo(rayTraceResult)) {
-            return@tickHandler
+        if (!SilentHotbar.selectSlotSilently(this, target.hotbarItemSlot, 1)) {
+            return
         }
-
-        SilentHotbar.selectSlotSilently(this, target.hotbarItemSlot, 1)
 
         val successFunction = {
             cooldownTimer.waitForAtLeast((cooldown * 1000.0F).toLong())
-            lastAttemptTimer.reset()
-
-            lastExtinguishPos = target.placementTarget.placedBlock
+            pickupTracker.record(target.placementTarget.placedBlock)
 
             true
         }
 
-        doPlacement(rayTraceResult, hand = target.hotbarItemSlot.useHand,
-            onItemUseSuccess = successFunction, onPlacementSuccess = successFunction)
+        doPlacement(
+            rayTraceResult,
+            rotation,
+            hand = target.hotbarItemSlot.useHand,
+            onItemUseSuccess = successFunction,
+            onPlacementSuccess = successFunction,
+        )
     }
 
     private fun planExtinguishing(): PlacementPlan? {
@@ -169,32 +150,12 @@ object ModuleExtinguish: ClientModule("Extinguish", ModuleCategories.WORLD) {
         } ?: return null
 
         val playerPos = frameOnGround.pos.toBlockPos()
-
-        val options = BlockPlacementTargetFindingOptions(
-            BlockOffsetOptions.Default,
-            FaceHandlingOptions(CenterTargetPositionFactory),
-            stackToPlaceWith = waterBucketSlot.itemStack,
-            PlayerLocationOnPlacement(position = frameOnGround.pos),
-        )
-
-        val bestPlacementPlan = findBestBlockPlacementTarget(playerPos, options) ?: return null
-
-        return PlacementPlan(playerPos, bestPlacementPlan, waterBucketSlot)
+        return planPlacementAtPos(playerPos, waterBucketSlot, frameOnGround.pos)
     }
 
     private fun planPickup(blockPos: BlockPos): PlacementPlan? {
         val bucket = Slots.OffhandWithHotbar.findClosestSlot(Items.BUCKET) ?: return null
-
-        val options = BlockPlacementTargetFindingOptions(
-            BlockOffsetOptions.Default,
-            FaceHandlingOptions(CenterTargetPositionFactory),
-            stackToPlaceWith = bucket.itemStack,
-            PlayerLocationOnPlacement(position = player.position()),
-        )
-
-        val bestPlacementPlan = findBestBlockPlacementTarget(blockPos, options) ?: return null
-
-        return PlacementPlan(blockPos, bestPlacementPlan, bucket)
+        return planPlacementAtPos(blockPos, bucket)
     }
 
 }

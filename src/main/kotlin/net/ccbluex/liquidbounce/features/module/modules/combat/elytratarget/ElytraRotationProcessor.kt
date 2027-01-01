@@ -19,32 +19,35 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget
 
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ElytraRotationProcessor.ignoreKillAura
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
+import net.ccbluex.liquidbounce.utils.aiming.aim.AimGoal
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.data.RotationDelta
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.math.fma
 import net.ccbluex.liquidbounce.utils.math.minus
-import net.ccbluex.liquidbounce.utils.math.plus
-import net.ccbluex.liquidbounce.utils.math.times
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.Vec3
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.random.Random
 
 private const val BASE_YAW_SPEED = 45.0f
 private const val BASE_PITCH_SPEED = 35.0f
 private const val IDEAL_DISTANCE = 10
 
-internal object ElytraRotationProcessor : Configurable("Rotations"), RotationProcessor, EventListener {
+internal object ElytraRotationProcessor : ValueGroup("Rotations"), RotationProcessor, EventListener {
     private val sharpRotations by boolean("Sharp", false)
     internal val ignoreKillAura by boolean("IgnoreKillAuraRotation", true)
     internal val look by boolean("Look", false)
@@ -72,9 +75,9 @@ internal object ElytraRotationProcessor : Configurable("Rotations"), RotationPro
     private inline val randomDirectionVector
         get() = with (System.currentTimeMillis() / 1000.0) {
             Vec3(
-                sin(this * 1.8) * 0.04 + (Math.random() - 0.5) * 0.02,
-                sin(this * 2.2) * 0.03 + (Math.random() - 0.5) * 0.015,
-                cos(this * 1.8) * 0.04 + (Math.random() - 0.5) * 0.02,
+                sin(this * 1.8) * 0.04 + (Random.nextDouble() - 0.5) * 0.02,
+                sin(this * 2.2) * 0.03 + (Random.nextDouble() - 0.5) * 0.015,
+                cos(this * 1.8) * 0.04 + (Random.nextDouble() - 0.5) * 0.02,
             )
         }
 
@@ -85,12 +88,8 @@ internal object ElytraRotationProcessor : Configurable("Rotations"), RotationPro
      * Please do not use this ANYWHERE ELSE
      * This is only for [ModuleElytraTarget]
      */
-    override fun process(
-        rotationTarget: RotationTarget,
-        currentRotation: Rotation,
-        targetRotation: Rotation
-    ): Rotation {
-        val delta = currentRotation.rotationDeltaTo(targetRotation)
+    override fun turn(view: Rotation, goal: AimGoal, isFresh: Boolean): RotationDelta {
+        val delta = view.rotationDeltaTo(goal.rotation)
 
         val (deltaYaw, deltaPitch) = delta
         val difference = delta.length()
@@ -133,10 +132,7 @@ internal object ElytraRotationProcessor : Configurable("Rotations"), RotationPro
             movePitch += microAdjustment * 0.8f
         }
 
-        return Rotation(
-            currentRotation.yaw + moveYaw,
-            Math.clamp(currentRotation.pitch + movePitch, -90.0f, 90.0f),
-        )
+        return RotationDelta(moveYaw, Math.clamp(view.pitch + movePitch, -90.0f, 90.0f) - view.pitch)
     }
 
     @Suppress("unused")
@@ -149,16 +145,17 @@ internal object ElytraRotationProcessor : Configurable("Rotations"), RotationPro
             MovementCorrection.STRICT
         }
 
-        calculateRotation(target).let {
+        calculateRotation(target).let { (yaw, pitch) ->
             RotationManager.setRotationTarget(
                 /*
-                 * Don't use the RotationConfigurable because I need to superfast rotations.
+                 * Don't use the [RotationsValueGroup] because I need to superfast rotations.
                  * Without any setting and angle smoothing
                  */
                 plan = RotationTarget(
-                    rotation = it,
+                    yaw = yaw,
+                    pitch = pitch,
                     entity = target,
-                    processors = listOfNotNull(ElytraRotationProcessor),
+                    aim = ElytraRotationProcessor,
                     ticksUntilReset = 1,
                     resetThreshold = 1f,
                     considerInventory = true,
@@ -172,14 +169,14 @@ internal object ElytraRotationProcessor : Configurable("Rotations"), RotationPro
 
     @Suppress("NOTHING_TO_INLINE")
     private inline fun calculateRotation(target: LivingEntity): Rotation {
-        var targetPos = prediction.predictPosition(target, rotateAt.position(target)) + randomDirectionVector * 4.0
+        var targetPos = prediction.predictPosition(target, rotateAt.position(target)).fma(4.0, randomDirectionVector)
 
         if (autoDistance) {
             val direction = (targetPos - player.position()).normalize()
             val distance = player.position().distanceToSqr(direction)
 
             if (distance < IDEAL_DISTANCE * IDEAL_DISTANCE) {
-                targetPos -= direction * (IDEAL_DISTANCE - distance)
+                targetPos = targetPos.fma(distance - IDEAL_DISTANCE, direction)
             }
         }
 

@@ -18,10 +18,15 @@
  */
 package net.ccbluex.liquidbounce.integration.backend.input
 
+import net.ccbluex.liquidbounce.features.addon.AddonApi
+
 /**
  * Interface for browsers that can handle input events
  */
+@AddonApi
 interface InputHandler {
+
+    fun filesDropped(paths: List<String>, localX: Double, localY: Double) = Unit
 
     /**
      * Handles mouse click events
@@ -56,5 +61,5 @@ interface InputHandler {
     /**
      * Handles character typed events
      */
-    fun charTyped(char: Char, modifiers: Int)
+    fun charTyped(codepoint: Int)
 }

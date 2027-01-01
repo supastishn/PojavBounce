@@ -5,7 +5,8 @@
     import {createEventDispatcher} from "svelte";
     import {listen} from "../../../integration/ws";
     import type {KeyboardKeyEvent, MouseButtonEvent} from "../../../integration/events";
-    import {isClickGuiScreen, UNKNOWN_KEY} from "../../../util/keybind_utils";
+    import {isClickGuiScreen, UNKNOWN_KEY} from "../../../util/utils";
+    import {escapeLayer} from "../../../integration/escape";
 
     export let setting: ModuleSetting;
 
@@ -38,6 +39,9 @@
         dispatch("change");
     }
 
+    const layer = escapeLayer(toggleBinding);
+    $: layer.setOpen(binding);
+
     listen("keyboardKey", async (e: KeyboardKeyEvent) => {
         if (!isClickGuiScreen(e.screen)) {
             return;
@@ -49,7 +53,7 @@
 
         binding = false;
 
-        if (e.keyCode !== 256) {
+        if (e.keyCode !== 27 /* SDLK_ESCAPE */) {
             cSetting.value = e.key;
         } else {
             cSetting.value = UNKNOWN_KEY;
@@ -65,7 +69,7 @@
             return;
         }
 
-        if (!binding || (e.button === 0 && isHovered)) {
+        if (!binding || (e.button === 1 /* SDL_BUTTON_LEFT */ && isHovered)) {
             return;
         }
 
@@ -101,7 +105,6 @@
 </div>
 
 <style lang="scss">
-  @use "../../../colors.scss" as *;
 
   .setting {
     padding: 7px 0;
@@ -109,12 +112,12 @@
 
   .change-bind {
     background-color: transparent;
-    border: solid 2px $accent-color;
+    border: solid 2px var(--accent-color);
     border-radius: 3px;
     cursor: pointer;
     padding: 4px;
     font-weight: 500;
-    color: $clickgui-text-color;
+    color: var(--clickgui-text-color);
     font-size: 12px;
     font-family: "Inter", sans-serif;
     width: 100%;
@@ -127,7 +130,7 @@
     }
 
     .none {
-      color: $clickgui-text-dimmed-color;
+      color: var(--clickgui-text-dimmed-color);
     }
   }
 </style>

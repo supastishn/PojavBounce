@@ -18,14 +18,12 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world.packetmine.mode
 
-import it.unimi.dsi.fastutil.ints.IntObjectImmutablePair
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.BlockBreakingProgressEvent
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.MineTarget
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.ModulePacketMine
+import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
-import net.minecraft.world.InteractionHand
-import net.minecraft.world.item.ItemStack
 
 object NormalMineMode : MineMode("Normal") {
 
@@ -43,7 +41,7 @@ object NormalMineMode : MineMode("Normal") {
             )
         }
 
-        ModulePacketMine.swingMode.swing(InteractionHand.MAIN_HAND)
+        ModulePacketMine.swingMode.attackSwing()
     }
 
     override fun finish(mineTarget: MineTarget) {
@@ -56,7 +54,7 @@ object NormalMineMode : MineMode("Normal") {
             )
         }
 
-        ModulePacketMine.swingMode.swing(InteractionHand.MAIN_HAND)
+        ModulePacketMine.swingMode.attackSwing()
 
         if (clientSideSet) {
             interaction.destroyBlock(mineTarget.targetPos)
@@ -64,11 +62,15 @@ object NormalMineMode : MineMode("Normal") {
 
         mineTarget.finished = true
         if (!waitForConfirm) {
-            ModulePacketMine._resetTarget()
+            ModulePacketMine.resetTarget()
         }
     }
 
-    override fun shouldUpdate(mineTarget: MineTarget, slot: IntObjectImmutablePair<ItemStack>?): Boolean {
+    override fun shouldPreventTargetChange(mineTarget: MineTarget): Boolean {
+        return waitForConfirm && mineTarget.finished
+    }
+
+    override fun shouldUpdate(mineTarget: MineTarget, slot: HotbarItemSlot?): Boolean {
         return !mineTarget.finished
     }
 

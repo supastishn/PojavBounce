@@ -21,8 +21,11 @@ package net.ccbluex.liquidbounce.utils.text;
 
 import com.google.common.base.Suppliers;
 import kotlinx.coroutines.Deferred;
+import net.ccbluex.liquidbounce.utils.client.error.StackTraceTextKt;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.Style;
 
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -35,29 +38,32 @@ import java.util.function.Supplier;
  * @param onException The component to display when an exception occurs.
  */
 public record AsyncLoadingText(
-    Deferred<Component> delegate,
-    Supplier<Component> onLoading,
-    Function<Throwable, Component> onException
+    Deferred<? extends Component> delegate,
+    Supplier<? extends Component> onLoading,
+    Function<? super Throwable, ? extends Component> onException
 ) implements DelegatedComponent {
 
-    public static final Supplier<Component> DEFAULT_ON_LOADING =
+    public static final Supplier<? extends Component> DEFAULT_ON_LOADING =
         Suppliers.ofInstance(PlainText.of("Loading...", ChatFormatting.GRAY));
-    public static final Function<Throwable, Component> DEFAULT_ON_EXCEPTION =
+    public static final Function<? super Throwable, ? extends Component> DEFAULT_ON_EXCEPTION =
         throwable -> {
             String message = throwable.getMessage();
 
+            Style style = Style.EMPTY.applyFormat(ChatFormatting.RED)
+                .withHoverEvent(new HoverEvent.ShowText(DelegatedComponent.lazy(() -> StackTraceTextKt.stackTraceText(throwable))));
+
             return PlainText.of(message == null ?
                 "Unknown error (" + throwable.getClass().getName() + ")" :
-                message, ChatFormatting.RED);
+                message, style);
         };
 
-    public AsyncLoadingText(Deferred<Component> delegate) {
+    public AsyncLoadingText(Deferred<? extends Component> delegate) {
         this(delegate, DEFAULT_ON_LOADING, DEFAULT_ON_EXCEPTION);
     }
 
     @Override
     public Component get() {
-        if (delegate().isActive()) {
+        if (!delegate().isCompleted()) {
             return onLoading().get();
         }
 

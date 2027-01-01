@@ -1,9 +1,12 @@
-
 export interface Metadata {
     id: string;
     name: string;
     version: string;
     authors: string[];
+    colors: {
+        Accent: string;
+        Tint: string;
+    }
     screens: string[];
     overlays: string[];
     components: string[];
@@ -12,6 +15,11 @@ export interface Metadata {
         name: string;
         types: string[];
     }[];
+}
+
+export interface ModuleCategory {
+    name: string;
+    icon: string | null;
 }
 
 export interface Module {
@@ -47,10 +55,31 @@ export type ModuleSetting =
     | ColorSetting
     | TextSetting
     | BindSetting
-    | VectorSetting
+    | Vec2Setting
+    | Vec3Setting
     | KeySetting
     | FileSetting
-    | CurveSetting;
+    | CurveSetting
+    | InventoryLayoutSetting;
+
+export interface LayoutSlot {
+    items: string[];
+    ignored: boolean;
+}
+
+export interface LayoutLimit {
+    count: number;
+    items: string[];
+}
+
+export interface InventoryLayout {
+    hotbar: LayoutSlot[];
+    limits: LayoutLimit[];
+}
+
+export interface InventoryLayoutSetting extends Setting<InventoryLayout> {
+    groups: { value: string, name: string, icon: string }[];
+}
 
 export type File = string;
 
@@ -69,8 +98,8 @@ export interface Setting<V> {
     valueType: string;
     name: string;
     value: V;
-    description: string;
-    key: string;
+    description: string | undefined;
+    key: string | undefined;
 }
 
 export interface FileSetting extends Setting<File> {
@@ -78,7 +107,7 @@ export interface FileSetting extends Setting<File> {
     supportedExtensions: string[] | undefined;
 }
 
-export interface CurveSetting extends Setting<Vector2f[]> {
+export interface CurveSetting extends Setting<Vec2[]> {
     xAxis: {
         label: string;
         range: Range;
@@ -103,7 +132,11 @@ export interface BindSetting extends Setting<InputBind> {
 export interface TextSetting extends Setting<string> {
 }
 
-export interface VectorSetting extends Setting<Vec3> {
+export interface Vec2Setting extends Setting<Vec2> {
+}
+
+export interface Vec3Setting extends Setting<Vec3> {
+    useLocateButton: boolean;
 }
 
 export interface ColorSetting extends Setting<number> {
@@ -153,6 +186,7 @@ export interface ListSetting extends Setting<string[]> {
 
 export interface RegistryListSetting extends ListSetting {
     registry: string;
+    groups?: { value: string, name: string, icon: string }[];
 }
 
 export interface ItemListSetting extends ListSetting {
@@ -163,6 +197,9 @@ export interface NamedItem {
     name: string;
     value: string;
     icon: string | undefined;
+    group?: boolean;
+    declared?: boolean;
+    members?: NamedItem[];
 }
 
 export interface ConfigurableSetting extends Setting<ModuleSetting[]> {
@@ -177,7 +214,7 @@ export interface InputBind {
     modifiers: BindModifier[];
 }
 
-export type BindAction = "Toggle" | "Hold";
+export type BindAction = "Toggle" | "Hold" | "Smart";
 
 export type BindModifier = "Shift" | "Control" | "Alt" | "Super";
 
@@ -237,11 +274,15 @@ export interface StatusEffect {
     color: number;
 }
 
-export interface Vec3 {
-    x: number;
-    y: number;
-    z: number;
+export interface Vec2 extends Vec<"x" | "y"> {
 }
+
+export interface Vec3 extends Vec<"x" | "y" | "z"> {
+}
+
+export type VecAxis = "x" | "y" | "z" | "w";
+
+export type Vec<D extends VecAxis> = Record<D, number>;
 
 export interface ItemStack {
     identifier: string;
@@ -249,10 +290,6 @@ export interface ItemStack {
     damage: number;
     maxDamage: number;
     displayName: TextComponent | string;
-    /**
-     * @deprecated use {@link enchantments} instead.
-     */
-    hasEnchantment: boolean;
     enchantments?: Record<string, number>;
 }
 
@@ -291,6 +328,13 @@ export interface Server {
     version: string;
     ping: number;
     resourcePackPolicy: string;
+    lan?: boolean;
+}
+
+export interface ConnectionDetails {
+    remoteAddress: string;
+    serverAddress: string;
+    proxy: boolean;
 }
 
 export interface TextComponent {
@@ -315,6 +359,7 @@ export interface Account {
     avatar: string;
     favorite: boolean;
     id: number;
+    invalid: boolean;
     type: string;
     username: string;
     uuid: string;
@@ -339,6 +384,8 @@ export interface Proxy {
     port: number;
     type: 'HTTP' | 'SOCKS5';
     forwardAuthentication: boolean;
+    proxyResourcePacks: boolean;
+    proxyDns: boolean;
     favorite: boolean;
     credentials: {
         username: string;
@@ -368,13 +415,28 @@ export interface GameWindow {
 export interface Theme {
     name: string;
     id: string;
+    colors: {
+        accent: number;
+        tint: number;
+    };
     settings: { [name: string]: any };
 }
 
 export interface HudComponent {
     name: string;
+    description: string;
     id: string;
     settings: { [name: string]: any };
+    width?: number;
+    height?: number;
+}
+
+export interface HudComponentCatalogEntry {
+    name: string;
+    description: string;
+    id: string;
+    singleton: boolean;
+    canAdd: boolean;
 }
 
 export interface Alignment {
@@ -460,19 +522,30 @@ export interface Screen {
     title: string,
 }
 
+export interface ClientUser {
+    uid: string;
+    email: string;
+    name?: string;
+    nickname: string;
+    roles: { id: string; displayName: string }[];
+    permissions: string[];
+    premium: boolean;
+    cosmetics: { category?: string; style?: string; enabled?: boolean }[];
+}
+
 export interface RegistryItem {
     name: string;
     icon: string | undefined;
 }
 
+export interface RegistryRelation {
+    relation: "group" | "parent";
+    relative: string;
+}
+
 export interface Range {
     from: number;
     to: number;
-}
-
-export interface Vector2f {
-    x: number;
-    y: number;
 }
 
 export interface BedState {

@@ -44,7 +44,7 @@ nor legally binding.
 
 LiquidBounce uses Gradle; to make sure that it is installed properly, you can
 check [Gradle's website](https://gradle.org/install/). It also requires [Node.js](https://nodejs.org) to be installed for
-our [theme](https://github.com/CCBlueX/LiquidBounce/tree/nextgen/src-theme).
+our [theme](https://github.com/CCBlueX/LiquidBounce/tree/main/src-theme).
 
 1. Clone the repository using `git clone --recurse-submodules https://github.com/CCBlueX/LiquidBounce`.
 2. CD into the local repository. (`cd LiquidBounce`)
@@ -68,3 +68,12 @@ submit a pull request.
 ## Stats
 
 ![Alt](https://repobeats.axiom.co/api/embed/ad3a9161793c4dfe50934cd4442d25dc3ca93128.svg "Repobeats analytics image")
+
+## Imprint
+
+**CCBlueX**  
+Vahrenwalder Str. 269A
+30179 Hanover
+Germany
+
+**Owner and responsible for the content:** Marco Beyer

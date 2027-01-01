@@ -22,8 +22,8 @@ package net.ccbluex.liquidbounce.utils.block
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet
 import net.ccbluex.liquidbounce.utils.block.CachedBlockPosSpheres.RADIUS
 import net.minecraft.core.BlockPos
-import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.Test
 
 class CachedBlockPosSpheresTest {
 
@@ -49,6 +49,26 @@ class CachedBlockPosSpheresTest {
                 }
             }
             assertEquals(cachedPositions, calculatedPositions)
+        }
+    }
+
+    @Suppress("NestedBlockDepth")
+    @Test
+    fun `range covers exactly the requested radii`() {
+        for (fromRadius in 0..RADIUS) {
+            val expected = LongOpenHashSet()
+            for (x in -RADIUS..RADIUS) {
+                for (y in -RADIUS..RADIUS) {
+                    for (z in -RADIUS..RADIUS) {
+                        val radiusSq = x * x + y * y + z * z
+                        if (radiusSq < fromRadius * fromRadius || radiusSq > RADIUS * RADIUS) {
+                            continue
+                        }
+                        expected.add(BlockPos.asLong(x, y, z))
+                    }
+                }
+            }
+            assertEquals(expected, LongOpenHashSet(CachedBlockPosSpheres.rangeLong(fromRadius, RADIUS)))
         }
     }
 

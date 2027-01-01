@@ -63,14 +63,14 @@ sealed class AbstractBlockLocationTracker<T> : ChunkScanner.BlockChangeSubscribe
     /**
      * Returns a [Sequence] providing all tracked [BlockPos].
      *
-     * Note: The elements of the [Sequence] is [BlockPos.Mutable]. Copy them if they will be maintained.
+     * Note: The elements of the [Sequence] is [BlockPos.MutableBlockPos]. Copy them if they will be maintained.
      */
     abstract fun allPositions(): Sequence<BlockPos>
 
     /**
      * Returns a [Sequence] providing all tracked [BlockPos] and its state [T].
      *
-     * Note: The elements of the [Map.Entry.key] is [BlockPos.Mutable]. Copy them if they will be maintained.
+     * Note: The elements of the [Map.Entry.key] is [BlockPos.MutableBlockPos]. Copy them if they will be maintained.
      */
     abstract fun iterate(): Sequence<Map.Entry<BlockPos, T>>
 
@@ -79,9 +79,7 @@ sealed class AbstractBlockLocationTracker<T> : ChunkScanner.BlockChangeSubscribe
      */
     abstract fun isEmpty(): Boolean
 
-    open fun onUpdated() {
-        // NOP
-    }
+    open fun onUpdated() = Unit
 
     final override fun recordBlock(pos: BlockPos, state: BlockState, cleared: Boolean) {
         val newState = this.getStateFor(pos, state)
@@ -95,9 +93,7 @@ sealed class AbstractBlockLocationTracker<T> : ChunkScanner.BlockChangeSubscribe
         }
     }
 
-    final override fun chunkUpdate(chunk: LevelChunk) {
-        // NOP
-    }
+    override fun chunkUpdate(chunk: LevelChunk) = Unit
 
     /**
      * This base implementation stores multiple [BlockPos] for each state [T].
@@ -146,7 +142,7 @@ sealed class AbstractBlockLocationTracker<T> : ChunkScanner.BlockChangeSubscribe
         }
 
         fun iterate(type: T): Sequence<BlockPos> {
-            val positions = stateAndPositions[type] ?: return emptySequence()
+            val positions = stateAndPositions[type] ?: return []
 
             return sequence {
                 val mutable = BlockPos.MutableBlockPos()

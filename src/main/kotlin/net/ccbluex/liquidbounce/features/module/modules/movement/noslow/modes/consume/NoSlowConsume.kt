@@ -18,9 +18,9 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement.noslow.modes.consume
 
-import net.ccbluex.liquidbounce.config.types.nesting.NoneChoice
+import net.ccbluex.liquidbounce.config.types.group.NoneMode
 import net.ccbluex.liquidbounce.features.module.modules.movement.noslow.NoSlowUseActionHandler
-import net.ccbluex.liquidbounce.features.module.modules.movement.noslow.modes.shared.NoSlowNoBlockInteract
+import net.ccbluex.liquidbounce.features.module.modules.movement.noslow.modes.shared.NoSlowHypixel20240525
 import net.ccbluex.liquidbounce.features.module.modules.movement.noslow.modes.shared.NoSlowSharedGrim2360
 import net.ccbluex.liquidbounce.features.module.modules.movement.noslow.modes.shared.NoSlowSharedGrim2364MC18
 import net.ccbluex.liquidbounce.features.module.modules.movement.noslow.modes.shared.NoSlowSharedGrim2371
@@ -32,19 +32,20 @@ import net.minecraft.world.item.ItemUseAnimation
 object NoSlowConsume : NoSlowUseActionHandler("Consume") {
 
     @Suppress("unused")
-    private val noBlockInteract = tree(NoSlowNoBlockInteract(this) { action ->
+    private val noBlockInteract = tree(NoSlowHypixel20240525(this) { action ->
         action == ItemUseAnimation.EAT || action == ItemUseAnimation.DRINK
     })
 
     @Suppress("unused")
-    private val modes = choices(this, "Mode") {
+    private val modes = modes(this, "Mode") {
         arrayOf(
-            NoneChoice(it),
+            NoneMode(it),
             NoSlowSharedGrim2360(it),
             NoSlowSharedGrim2364MC18(it),
             NoSlowSharedInvalidHand(it),
             NoSlowSharedGrim2371(it),
-            NoSlowConsumeIntave14(it),
+            NoSlowConsumeJump(it),
+            NoSlowConsumeIntave1484(it),
             NoSlowConsumeRelease(it)
         )
     }

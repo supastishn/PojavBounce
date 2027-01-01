@@ -18,46 +18,65 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world.autofarm
 
+import net.ccbluex.agent.skills.farm.Crops
+import net.ccbluex.agent.v26_3.toAgent
 import net.ccbluex.liquidbounce.utils.block.AbstractBlockLocationTracker
-import net.ccbluex.liquidbounce.utils.block.getState
+import net.ccbluex.liquidbounce.utils.block.state
+import net.ccbluex.liquidbounce.utils.client.world
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
-import net.minecraft.tags.BlockTags
-import net.minecraft.world.level.block.FarmBlock
-import net.minecraft.world.level.block.SoulSandBlock
 import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.level.chunk.LevelChunk
+import java.util.function.Predicate
 
-object AutoFarmBlockTracker : AbstractBlockLocationTracker.State2BlockPos<AutoFarmTrackedState>() {
+object AutoFarmBlockTracker : AbstractBlockLocationTracker.State2BlockPos<AutoFarmTrackedState>(),
+    Predicate<BlockState> {
+    override val shouldCallRecordBlockOnChunkUpdate: Boolean
+        get() = false
+
+    /**
+     * [net.minecraft.world.level.chunk.ChunkAccess.findBlocks] filters whole sections through
+     * [net.minecraft.world.level.chunk.LevelChunkSection.maybeHas] before touching any block.
+     */
+    override fun chunkUpdate(chunk: LevelChunk) {
+        chunk.findBlocks(this) { pos, state ->
+            getStateFor(pos, state)?.let { track(pos, it) }
+        }
+    }
+
     override fun getStateFor(pos: BlockPos, state: BlockState): AutoFarmTrackedState? {
         return when {
-            pos.readyForHarvest(state) -> AutoFarmTrackedState.ReadyForHarvest
+            Crops.isRipe(world.toAgent(), pos.toAgent(), state.toAgent()) -> AutoFarmTrackedState.ReadyForHarvest
 
             pos.canUseBoneMeal(state) -> AutoFarmTrackedState.Bonemealable
 
-            state.`is`(BlockTags.JUNGLE_LOGS) -> AutoFarmTrackedState.Plantable.JUNGLE_LOGS
+            state.supportsCocoa -> AutoFarmTrackedState.Plantable.JUNGLE_LOGS
 
             else -> {
                 val cache = BlockPos.MutableBlockPos()
-                val blockBelow = cache.setWithOffset(pos, Direction.DOWN).getState()?.block ?: return null
+                val stateBelow = cache.setWithOffset(pos, Direction.DOWN).state ?: return null
                 if (state.isAir) {
                     // If this position is air, check placeable position below
-                    when (blockBelow) {
-                        is FarmBlock -> track(cache, AutoFarmTrackedState.Plantable.FARM)
-                        is SoulSandBlock -> track(cache, AutoFarmTrackedState.Plantable.SOUL_SAND)
+                    when {
+                        stateBelow.supportsCrops ->
+                            track(cache, AutoFarmTrackedState.Plantable.FARMLAND)
+
+                        stateBelow.supportsNetherWart ->
+                            track(cache, AutoFarmTrackedState.Plantable.SOUL_SAND)
                     }
 
                     // Air itself should be untracked
                     return null
-                } else if (blockBelow is SoulSandBlock || blockBelow is FarmBlock) {
+                } else if (stateBelow.supportsCrops || stateBelow.supportsNetherWart) {
                     // Not air, and block below is either farm or soul sand, untrack it
                     untrack(cache)
                 }
 
                 // Check if air above
-                if (cache.setWithOffset(pos, Direction.UP).getState()?.isAir == true) {
-                    when (state.block) {
-                        is FarmBlock -> AutoFarmTrackedState.Plantable.FARM
-                        is SoulSandBlock -> AutoFarmTrackedState.Plantable.SOUL_SAND
+                if (cache.setWithOffset(pos, Direction.UP).state?.isAir == true) {
+                    when {
+                        state.supportsCrops -> AutoFarmTrackedState.Plantable.FARMLAND
+                        state.supportsNetherWart -> AutoFarmTrackedState.Plantable.SOUL_SAND
                         else -> null
                     }
                 } else {
@@ -66,6 +85,8 @@ object AutoFarmBlockTracker : AbstractBlockLocationTracker.State2BlockPos<AutoFa
             }
         }
     }
+
+    override fun test(state: BlockState): Boolean = state.isAutoFarmCandidate()
 
 }
 

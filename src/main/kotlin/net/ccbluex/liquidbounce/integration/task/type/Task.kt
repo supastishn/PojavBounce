@@ -20,18 +20,22 @@
 package net.ccbluex.liquidbounce.integration.task.type
 
 import kotlinx.coroutines.Job
+import net.ccbluex.liquidbounce.features.addon.AddonApi
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * An asynchronous task with progress tracking
  */
+@AddonApi
 open class Task(val name: String) {
 
+    @Volatile
     var progress: Float = 0f
         get() = if (subTasks.isNotEmpty()) calculateProgress() else field
+    @Volatile
     var isCompleted: Boolean = false
-        get() = field && if (subTasks.isNotEmpty()) areAllSubTasksCompleted() else true
-    var startTime: Long = System.currentTimeMillis()
+        get() = field && (subTasks.isEmpty() || areAllSubTasksCompleted())
+    @Volatile
     var job: Job? = null
     val subTasks = ConcurrentHashMap<String, Task>()
 
@@ -39,14 +43,14 @@ open class Task(val name: String) {
      * Creates or gets an existing sub-task
      */
     fun getOrCreateTask(subTaskName: String): Task {
-        return subTasks.getOrPut(subTaskName) { Task(subTaskName) }
+        return subTasks.computeIfAbsent(subTaskName, ::Task)
     }
 
     /**
      * Creates or gets an existing download sub-task
      */
     fun getOrCreateFileTask(subTaskName: String): ResourceTask {
-        return subTasks.getOrPut(subTaskName) { ResourceTask(subTaskName) } as ResourceTask
+        return subTasks.computeIfAbsent(subTaskName, ::ResourceTask) as ResourceTask
     }
 
     /**

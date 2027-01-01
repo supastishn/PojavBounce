@@ -19,15 +19,15 @@
 
 package net.ccbluex.liquidbounce.utils.aiming.projectiles
 
+import net.ccbluex.agent.simulation.PositionExtrapolation
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.entity.PositionExtrapolation
+import net.ccbluex.liquidbounce.utils.math.toDegrees
+import net.ccbluex.liquidbounce.utils.math.yaw
 import net.ccbluex.liquidbounce.utils.render.trajectory.TrajectoryInfo
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.EntityDimensions
 import net.minecraft.world.phys.Vec3
 import kotlin.math.atan
-import kotlin.math.atan2
-import kotlin.math.hypot
 import kotlin.math.sqrt
 
 /**
@@ -36,7 +36,7 @@ import kotlin.math.sqrt
  *
  * Currently only used as backup
  */
-object PolynomialProjectileAngleCalculator: ProjectileAngleCalculator() {
+object PolynomialProjectileAngleCalculator: ProjectileAngleCalculator {
     override fun calculateAngleFor(
         projectileInfo: TrajectoryInfo,
         sourcePos: Vec3,
@@ -44,11 +44,17 @@ object PolynomialProjectileAngleCalculator: ProjectileAngleCalculator() {
         targetShape: EntityDimensions
     ): Rotation? {
         val basePos = targetPosFunction.getPositionInTicks(0.0)
-        val estimatedTicksUntilImpact = basePos.distanceTo(sourcePos) / projectileInfo.initialVelocity
+        val drift = projectileInfo.drift()
+        var diff: Vec3 = basePos.subtract(sourcePos)
+        repeat(4) {
+            val estimatedTicksUntilImpact = diff.length() / projectileInfo.initialVelocity
+            diff = targetPosFunction.getPositionInTicks(estimatedTicksUntilImpact)
+                .add(0.0, targetShape.height * 0.5, 0.0)
+                .subtract(sourcePos)
+                .subtract(drift.scale(estimatedTicksUntilImpact))
+        }
 
-        val diff: Vec3 = targetPosFunction.getPositionInTicks(estimatedTicksUntilImpact).subtract(sourcePos)
-
-        val horizontalDistance = hypot(diff.x, diff.z)
+        val horizontalDistance = diff.horizontalDistance()
         val pearlInfo = TrajectoryInfo.GENERIC
 
         val velocity = pearlInfo.initialVelocity
@@ -65,11 +71,9 @@ object PolynomialProjectileAngleCalculator: ProjectileAngleCalculator() {
         }
 
         val pitchRad = atan((velocity2 - sqrt(sqrt)) / (gravity * horizontalDistance))
-        val yawRad = atan2(diff.z, diff.x)
-
         return Rotation(
-            Mth.wrapDegrees(Math.toDegrees(yawRad).toFloat() - 90f),
-            Mth.wrapDegrees((-Math.toDegrees(pitchRad)).toFloat())
+            diff.yaw,
+            Mth.wrapDegrees(-pitchRad.toDegrees().toFloat())
         )
     }
 }

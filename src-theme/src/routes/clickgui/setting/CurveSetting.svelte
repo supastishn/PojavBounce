@@ -1,5 +1,5 @@
 <script lang="ts">
-    import type {CurveSetting, ModuleSetting} from "../../../integration/types";
+    import type {CurveSetting, ModuleSetting, Vec2} from "../../../integration/types";
     import {convertToSpacedString, spaceSeperatedNames} from "../../../theme/theme_config";
     import {createEventDispatcher, onDestroy, onMount} from "svelte";
     import {
@@ -8,10 +8,8 @@
         LinearScale,
         LineController,
         LineElement,
-        type Point,
         PointElement,
-        ScatterController,
-        type ScatterDataPoint
+        ScatterController
     } from "chart.js";
     import dragDataPlugin from "chartjs-plugin-dragdata";
     import ExpandArrow from "./common/ExpandArrow.svelte";
@@ -29,7 +27,7 @@
 
     $: setItem(thisPath, expanded.toString());
 
-    type TChart = ChartJS<'line', ScatterDataPoint[], unknown>;
+    type TChart = ChartJS<'line', Vec2[], unknown>;
 
     let canvasElement: HTMLCanvasElement;
     let chart: TChart | null = null;
@@ -40,22 +38,50 @@
     const EPS = 1e-9;
     // Points at the exact edges of the x-axis are locked. This margin prevents additional points from being locked.
     const EDGE_MARGIN = 1e-6;
-    const COLOR_ACCENT = "#4677ff"; // NOTE: This should be read from a color file in the future.
-    const COLOR_GRID = "#333333";
-    const COLOR_DIMMED_TEXT = "rgba(211, 211, 211, 255)";
+    let themeObserver: MutationObserver | null = null;
+
+    function getThemeColor(name: string) {
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    }
+
+    function applyThemeColors() {
+        if (!chart) {
+            return;
+        }
+
+        const accentColor = getThemeColor("--clickgui-curve-accent-color");
+        const gridColor = getThemeColor("--clickgui-curve-grid-color");
+        const axisColor = getThemeColor("--clickgui-curve-axis-color");
+
+        const dataset = chart.data.datasets[0];
+        dataset.borderColor = accentColor;
+        dataset.pointBackgroundColor = accentColor;
+        dataset.pointHoverBackgroundColor = accentColor;
+
+        const xAxis = chart.options.scales?.x as any;
+        const yAxis = chart.options.scales?.y as any;
+
+        xAxis.grid.color = gridColor;
+        yAxis.grid.color = gridColor;
+        xAxis.ticks.color = axisColor;
+        yAxis.ticks.color = axisColor;
+        xAxis.title.color = axisColor;
+        yAxis.title.color = axisColor;
+
+        chart.update();
+    }
 
     function clamp(v: number, min: number, max: number) {
         return Math.min(Math.max(v, min), max)
     }
 
-    function sortPoints(arr: ScatterDataPoint[]) {
+    function sortPoints(arr: Vec2[]) {
         return arr.sort((a, b) => a.x - b.x);
     }
 
     function updateValue() {
         if (!chart) return;
-        const ds = chart.data.datasets[0] as any;
-        cSetting.value = ds.data.map((p: ScatterDataPoint) => ({x: p.x, y: p.y})) as Point[];
+        cSetting.value = chart.data.datasets[0].data.map(point => ({x: point.x, y: point.y}));
         setting = { ...cSetting };
         dispatch("change");
     }
@@ -68,7 +94,7 @@
 
         const dataset = chart.data.datasets[0];
 
-        const findAtX = (x: number) => dataset.data.find((p: ScatterDataPoint) => Math.abs(p.x - x) <= EPS);
+        const findAtX = (x: number) => dataset.data.find((p: Vec2) => Math.abs(p.x - x) <= EPS);
 
         if (findAtX(cSetting.xAxis.range.from) === undefined) {
             dataset.data.push({x: cSetting.xAxis.range.from, y: cSetting.yAxis.range.from / 2});
@@ -107,7 +133,7 @@
         };
     }
 
-    function lockEdgePoints(previousPoint: Point, currentPoint: Point) {
+    function lockEdgePoints(previousPoint: Vec2, currentPoint: Vec2) {
         const minOpen = cSetting.xAxis.range.from + EDGE_MARGIN;
         const maxOpen = cSetting.xAxis.range.to - EDGE_MARGIN;
 
@@ -138,12 +164,12 @@
                     showLine: true,
                     parsing: false,
                     borderWidth: 2,
-                    borderColor: COLOR_ACCENT,
+                    borderColor: getThemeColor("--clickgui-curve-accent-color"),
                     pointRadius: 5,
-                    pointBackgroundColor: COLOR_ACCENT,
+                    pointBackgroundColor: getThemeColor("--clickgui-curve-accent-color"),
                     pointBorderWidth: 0,
                     pointHoverRadius: 6,
-                    pointHoverBackgroundColor: COLOR_ACCENT,
+                    pointHoverBackgroundColor: getThemeColor("--clickgui-curve-accent-color"),
                     tension: cSetting.tension
                 }]
             },
@@ -156,15 +182,15 @@
                         min: cSetting.xAxis.range.from,
                         max: cSetting.xAxis.range.to,
                         grid: {
-                            color: COLOR_GRID
+                            color: getThemeColor("--clickgui-curve-grid-color")
                         },
                         ticks: {
-                            color: COLOR_DIMMED_TEXT
+                            color: getThemeColor("--clickgui-curve-axis-color")
                         },
                         title: {
                             display: true,
                             text: cSetting.xAxis.label,
-                            color: COLOR_DIMMED_TEXT
+                            color: getThemeColor("--clickgui-curve-axis-color")
                         }
                     },
                     y: {
@@ -172,15 +198,15 @@
                         min: cSetting.yAxis.range.from,
                         max: cSetting.yAxis.range.to,
                         grid: {
-                            color: COLOR_GRID
+                            color: getThemeColor("--clickgui-curve-grid-color")
                         },
                         ticks: {
-                            color: COLOR_DIMMED_TEXT
+                            color: getThemeColor("--clickgui-curve-axis-color")
                         },
                         title: {
                             display: true,
                             text: cSetting.yAxis.label,
-                            color: COLOR_DIMMED_TEXT
+                            color: getThemeColor("--clickgui-curve-axis-color")
                         }
                     }
                 },
@@ -196,7 +222,7 @@
                             if (!chart) return;
 
                             const previousPoint = chart.data.datasets[datasetIndex].data[index];
-                            const currentPoint = value as Point;
+                            const currentPoint = value as Vec2;
 
                             lockEdgePoints(previousPoint, currentPoint);
                         },
@@ -205,7 +231,7 @@
 
                             const dataset = chart.data.datasets[datasetIndex];
                             const previousPoint = dataset.data[index];
-                            const currentPoint = value as Point;
+                            const currentPoint = value as Vec2;
 
                             lockEdgePoints(previousPoint, currentPoint);
                             sortPoints(dataset.data);
@@ -224,7 +250,16 @@
 
         // Ensure endpoints exist and snap exactly to min/max at startup
         ensureEndpoints();
+        applyThemeColors();
         chart.update();
+
+        themeObserver = new MutationObserver(() => {
+            applyThemeColors();
+        });
+        themeObserver.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ["style", "class"]
+        });
     });
 
     // Adds a new point close to the position that was clicked.
@@ -270,6 +305,8 @@
     }
 
     onDestroy(() => {
+        themeObserver?.disconnect();
+        themeObserver = null;
         chart?.destroy();
         chart = null;
     });
@@ -289,7 +326,6 @@
 </div>
 
 <style lang="scss">
-  @use "../../../colors.scss" as *;
 
   .setting {
     padding: 7px 0;
@@ -310,7 +346,7 @@
   }
 
   .title {
-    color: $clickgui-text-color;
+    color: var(--clickgui-text-color);
     font-size: 12px;
     font-weight: 600;
   }

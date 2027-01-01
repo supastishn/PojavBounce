@@ -14,4 +14,7 @@
 /.kotlin/
 .DS_Store
 *.log
-documentation/MISTAKES.md
+/.fabric/
+.env
+/anti-cheats/
+.narrafork

@@ -19,38 +19,22 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features
 
-import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
-import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.StatusEffectBasedBuff
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.heldSlotForUse
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.PotionItem
-import net.minecraft.world.item.SplashPotionItem
+import net.minecraft.world.item.ThrowablePotionItem
 
 internal object Drink : StatusEffectBasedBuff("Drink") {
 
-    private var forceUseKey = false
+    override fun heldSlotFor(slot: HotbarItemSlot) = slot.heldSlotForUse
 
     override suspend fun execute(slot: HotbarItemSlot) {
-        forceUseKey = true
-        tickUntil { !passesRequirements }
-        forceUseKey = false
-    }
-
-    @Suppress("unused")
-    private val keyBindIsPressedHandler = handler<KeybindIsPressedEvent> { event ->
-        if (event.keyBinding == mc.options.keyUse && forceUseKey) {
-            event.isPressed = true
-        }
-    }
-
-    override fun onDisabled() {
-        forceUseKey = false
-        super.onDisabled()
+        holdUse(slot)
     }
 
     override fun isValidPotion(stack: ItemStack) =
-        stack.item is PotionItem && stack.item !is SplashPotionItem
+        stack.item is PotionItem && stack.item !is ThrowablePotionItem
 
 }

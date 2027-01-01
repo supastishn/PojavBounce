@@ -18,7 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.place
 
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import it.unimi.dsi.fastutil.ints.IntCollection
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.SubmoduleIdPredict
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.SwitchMode
@@ -28,14 +29,14 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.data.RotationWithVector
 import net.ccbluex.liquidbounce.utils.aiming.utils.findClosestPointOnBlockInLineWithCrystal
-import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlock
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceUpperBlockSide
 import net.ccbluex.liquidbounce.utils.block.SwingMode
-import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.client.Chronometer
-import net.ccbluex.liquidbounce.utils.client.clickBlockWithSlot
+import net.ccbluex.liquidbounce.utils.network.clickBlockWithSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.findClosestSlot
+import net.ccbluex.liquidbounce.utils.raytracing.findHitInCrosshair
+import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.ccbluex.liquidbounce.utils.render.placement.PlacementRenderer
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
@@ -44,9 +45,9 @@ import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import kotlin.math.max
 
-object SubmoduleCrystalPlacer : ToggleableConfigurable(ModuleCrystalAura, "Place", true) {
+object SubmoduleCrystalPlacer : ToggleableValueGroup(ModuleCrystalAura, "Place", true) {
 
-    private val swingMode by enumChoice("Swing", SwingMode.DO_NOT_HIDE)
+    private val swingMode by enumChoice("Swing", SwingMode.DO_NOT_HIDE, SwingMode.INTERACT_CHOICES)
     private val switchMode by enumChoice("Switch", SwitchMode.SILENT)
     val oldVersion by boolean("1_12_2", false)
     private val delay by int("Delay", 0, 0..1000, "ms")
@@ -86,13 +87,12 @@ object SubmoduleCrystalPlacer : ToggleableConfigurable(ModuleCrystalAura, "Place
     private val chronometer = Chronometer()
     private var blockHitResult: BlockHitResult? = null
 
-    // this is shit, but i can't think of a better way right now
+    // this is shit, but I can't think of a better way right now.
     // the problem with only one rotation is
     // that when the ca switches between two players very fast and one place is invalid it would fail
     private var previousRotations = ArrayDeque<Pair<Rotation, Rotation>>(2)
 
-    @Suppress("LongMethod", "CognitiveComplexMethod")
-    fun tick(excludeIds: IntArray? = null) {
+    fun tick(excludeIds: IntCollection? = null) {
         if (!enabled || !chronometer.hasAtLeastElapsed(delay.toLong())) {
             return
         }
@@ -106,6 +106,27 @@ object SubmoduleCrystalPlacer : ToggleableConfigurable(ModuleCrystalAura, "Place
 
         val targetPos = CrystalAuraPlaceTargetFactory.placementTarget ?: return
 
+        if (ModuleCrystalAura.isCrosshairOnly) {
+            addToRenderer()
+            queuePlacing(RotationManager.serverRotation, targetPos, ::findBlockInCrosshair)
+            return
+        }
+
+        val (rotation, side) = findRotation(targetPos) ?: return
+
+        if (ModuleCrystalAura.rotationMode.activeMode is NoRotationMode) {
+            blockHitResult = raytraceBlock(getMaxRange().toDouble(), rotation.rotation, targetPos)
+                ?.withDirection(side) ?: return
+        }
+
+        addToRenderer()
+        updatePrevious(rotation)
+        queuePlacing(rotation.rotation, targetPos) {
+            raytraceBlock(getMaxRange().toDouble(), RotationManager.serverRotation, targetPos)?.withDirection(side)
+        }
+    }
+
+    private fun findRotation(targetPos: BlockPos): Pair<RotationWithVector, Direction>? {
         val notSameRotation = RotationManager.serverRotation != previousRotations.lastOrNull()?.first
         val rotationsNotToMatch = if (notSameRotation && jitter) {
             previousRotations.map { it.second }
@@ -113,51 +134,34 @@ object SubmoduleCrystalPlacer : ToggleableConfigurable(ModuleCrystalAura, "Place
             null
         }
 
-        var side = Direction.UP
-        val rotation = if (onlyAbove) {
-            raytraceUpperBlockSide(
+        if (onlyAbove) {
+            val rotation = raytraceUpperBlockSide(
                 player.eyePosition,
                 range.toDouble(),
                 wallsRange.toDouble(),
                 targetPos,
                 rotationsNotToMatch = rotationsNotToMatch
-            )
-        } else {
-            val data = findClosestPointOnBlockInLineWithCrystal(
-                player.eyePosition,
-                range.toDouble(),
-                wallsRange.toDouble(),
-                targetPos,
-                notFacingAway,
-                rotationsNotToMatch
-            ) ?: return
-            side = data.second
+            ) ?: return null
 
-            data.first
-        } ?: return
-
-        if (ModuleCrystalAura.rotationMode.activeChoice is NoRotationMode) {
-            blockHitResult = raytraceBlock(
-                getMaxRange().toDouble(),
-                rotation.rotation,
-                targetPos,
-                targetPos.getState()!!
-            ) ?: return
+            return rotation to Direction.UP
         }
 
-        addToRenderer()
-        updatePrevious(rotation)
-        queuePlacing(rotation, targetPos, side)
+        return findClosestPointOnBlockInLineWithCrystal(
+            player.eyePosition,
+            range.toDouble(),
+            wallsRange.toDouble(),
+            targetPos,
+            notFacingAway,
+            rotationsNotToMatch
+        )
     }
 
-    private fun queuePlacing(rotation: RotationWithVector, targetPos: BlockPos, side: Direction) {
-        ModuleCrystalAura.rotationMode.activeChoice.rotate(rotation.rotation, isFinished = {
-            blockHitResult = raytraceBlock(
-                getMaxRange().toDouble(),
-                RotationManager.serverRotation,
-                targetPos,
-                targetPos.getState()!!
-            ) ?: return@rotate false
+    fun findBlockInCrosshair() = (findHitInCrosshair(range.toDouble()) as? BlockHitResult)
+        ?.takeIf { it.type == HitResult.Type.BLOCK && (!onlyAbove || it.direction == Direction.UP) }
+
+    private fun queuePlacing(rotation: Rotation, targetPos: BlockPos, findHit: () -> BlockHitResult?) {
+        ModuleCrystalAura.rotationMode.activeMode.rotate(rotation, isFinished = {
+            blockHitResult = findHit() ?: return@rotate false
 
             return@rotate blockHitResult!!.type == HitResult.Type.BLOCK && blockHitResult!!.blockPos == targetPos
         }, onFinished = {
@@ -165,9 +169,8 @@ object SubmoduleCrystalPlacer : ToggleableConfigurable(ModuleCrystalAura, "Place
                 return@rotate
             }
 
-            clickBlockWithSlot(
-                player,
-                blockHitResult?.withDirection(side) ?: return@rotate,
+            player.clickBlockWithSlot(
+                blockHitResult ?: return@rotate,
                 getSlot() ?: return@rotate,
                 swingMode,
                 switchMode,
@@ -210,7 +213,7 @@ object SubmoduleCrystalPlacer : ToggleableConfigurable(ModuleCrystalAura, "Place
     }
 
     private fun getSlot(): Int? {
-        return Slots.OffhandWithHotbar.findClosestSlot(Items.END_CRYSTAL)?.hotbarSlotForServer
+        return Slots.OffhandWithHotbar.findClosestSlot(Items.END_CRYSTAL)?.inventorySlot
     }
 
     fun getMaxRange() = max(range, wallsRange)

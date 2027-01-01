@@ -1,22 +1,27 @@
 import type {
     BedState,
-    HudComponent,
     ConfigurableSetting,
-    ItemStack, MinecraftKey, MinecraftKeyboardKey, MinecraftMouseKey,
+    ConnectionDetails,
+    HudComponent,
+    ItemStack,
+    MinecraftKey,
+    MinecraftKeyboardKey,
+    MinecraftMouseKey,
     PlayerData,
     Proxy,
     Screen,
     Server,
-    Session, Setting,
-    TextComponent,
+    Session,
+    Setting,
     StatusEffect,
+    TextComponent,
 } from "./types";
-
 
 
 export interface EventMap {
     socketReady: void;
 
+    themeColorChange: ThemeColorChangeEvent;
     clickGuiScaleChange: ClickGuiScaleChangeEvent;
     clickGuiValueChange: ClickGuiValueChangeEvent;
     spaceSeperatedNamesChange: SpaceSeperatedNamesChangeEvent;
@@ -43,6 +48,8 @@ export interface EventMap {
     componentsUpdate: ComponentsUpdateEvent;
     scaleFactorChange: ScaleFactorChangeEvent;
     browserUrlChange: BrowserUrlChangeEvent;
+    userLoggedIn: void;
+    userLoggedOut: void;
 
     //WindowEvents.kt
     mouseButton: MouseButtonEvent;
@@ -58,6 +65,7 @@ export interface EventMap {
     subtitle: TitleEventSubtitle;
     titleFade: TitleEventFade;
     clearTitle: TitleEventClear;
+    closedCaptions: ClosedCaptionsEvent;
 
     //GameEvents.kt
     key: KeyEvent;
@@ -66,10 +74,17 @@ export interface EventMap {
     chatSend: ChatSendEvent;
     chatReceive: ChatReceiveEvent;
     disconnect: void;
+    connectionDetails: ConnectionDetailsEvent;
     overlayMessage: OverlayMessageEvent;
 
     //PlayerEvents.kt
     death: void;
+}
+
+export interface ThemeColorChangeEvent {
+    themeId: string;
+    name: "Accent" | "Tint";
+    value: number;
 }
 
 export interface ClickGuiValueChangeEvent {
@@ -101,17 +116,22 @@ export interface MouseButtonEvent {
 
 export interface KeyboardCharEvent {
     codePoint: number;
-    modifiers: number;
 }
 
 export interface ScaleFactorChangeEvent {
     scaleFactor: number;
 }
 
-export interface ComponentsUpdateEvent {
-    id: string | null;
-    components: HudComponent[];
-}
+export type ComponentsUpdateEvent =
+    | {
+        source: "native";
+        components: HudComponent[];
+    }
+    | {
+        source: "theme";
+        themeId: string;
+        components: HudComponent[];
+    };
 
 export interface ClientPlayerDataEvent {
     playerData: PlayerData;
@@ -126,10 +146,12 @@ export interface OverlayMessageEvent {
     tinted: boolean;
 }
 
+export type NotificationSeverity = "INFO" | "SUCCESS" | "ERROR" | "ENABLED" | "DISABLED";
+
 export interface NotificationEvent {
     title: string;
     message: string;
-    severity: "INFO" | "SUCCESS" | "ERROR" | "ENABLED" | "DISABLED";
+    severity: NotificationSeverity;
 }
 
 export interface KeyEvent {
@@ -170,6 +192,10 @@ export interface AccountManagerLoginEvent {
 
 export interface ServerPingedEvent {
     server: Server;
+}
+
+export interface ConnectionDetailsEvent {
+    details: ConnectionDetails;
 }
 
 export interface ClientPlayerInventoryEvent {
@@ -265,6 +291,17 @@ export interface TitleEventFade {
 
 export interface TitleEventClear {
     reset: boolean;
+}
+
+export interface ClosedCaptionsEvent {
+    entries: ClosedCaptionEntry[];
+}
+
+export interface ClosedCaptionEntry {
+    text: TextComponent | string;
+    direction: "NONE" | "LEFT" | "RIGHT";
+    textColor: number;
+    backgroundColor: number;
 }
 
 export interface VirtualScreenEvent {

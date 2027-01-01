@@ -18,7 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.world
 
-import net.ccbluex.liquidbounce.config.types.NamedChoice
+import net.ccbluex.fastutil.enumSetAllOf
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -34,10 +35,14 @@ import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.kotlin.range
+import net.ccbluex.liquidbounce.utils.math.BY_Y
+import net.ccbluex.liquidbounce.utils.math.BY_Y_DESC
 import net.ccbluex.liquidbounce.utils.render.TargetRenderer
 import net.minecraft.core.BlockPos
+import net.minecraft.core.Vec3i
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
+import java.util.Comparator.comparingDouble
 import kotlin.math.max
 import kotlin.math.min
 
@@ -53,7 +58,7 @@ object ModuleBlockTrap : ClientModule("BlockTrap", ModuleCategories.WORLD) {
 
     private val doublePlace by multiEnumChoice<DoublePlace>("DoublePlace")
 
-    private val placeAt by multiEnumChoice("PlaceAt", PlaceAt.entries)
+    private val placeAt by multiEnumChoice("PlaceAt", enumSetAllOf<PlaceAt>())
 
     /**
      * Replaces broken blocks instantly.
@@ -167,18 +172,18 @@ object ModuleBlockTrap : ClientModule("BlockTrap", ModuleCategories.WORLD) {
      */
     @Suppress("unused")
     private enum class PlacePriority(
-        override val choiceName: String,
-        val comparator: Comparator<BlockPos>
-    ) : NamedChoice {
-        CLOSEST("Closest", compareBy { it.distToCenterSqr(player.position()) }),
-        FURTHEST("Furthest", compareByDescending { it.distToCenterSqr(player.position()) }),
-        HIGHEST("Highest", compareByDescending { it.y }),
-        LOWEST("Lowest", compareBy { it.y })
+        override val tag: String,
+        val comparator: Comparator<in BlockPos>
+    ) : Tagged {
+        CLOSEST("Closest", comparingDouble { it.distToCenterSqr(player.position()) }),
+        FURTHEST("Furthest", CLOSEST.comparator.reversed()),
+        HIGHEST("Highest", Vec3i.BY_Y_DESC),
+        LOWEST("Lowest", Vec3i.BY_Y)
     }
 
     private enum class PlaceAt(
-        override val choiceName: String
-    ) : NamedChoice {
+        override val tag: String
+    ) : Tagged {
         /**
          * Allows placing crystals next to their legs and keep them at the spot when disabled.
          */
@@ -191,8 +196,8 @@ object ModuleBlockTrap : ClientModule("BlockTrap", ModuleCategories.WORLD) {
     }
 
     private enum class DoublePlace(
-        override val choiceName: String
-    ) : NamedChoice {
+        override val tag: String
+    ) : Tagged {
         /**
          * Places two blocks above the target's head so that they can't mine the block and at the same time tower up to
          * escape.

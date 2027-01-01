@@ -18,10 +18,11 @@
  */
 package net.ccbluex.liquidbounce.render.engine.font
 
-import net.ccbluex.liquidbounce.render.engine.FontId
-import net.ccbluex.liquidbounce.render.engine.type.UV2f
-import net.minecraft.client.renderer.texture.DynamicTexture
-import org.lwjgl.opengl.GL11
+import com.mojang.renderpearl.api.GpuFormat
+import net.ccbluex.liquidbounce.annotations.ValueClassCandidate
+import net.ccbluex.liquidbounce.render.engine.type.BoundingBox2f
+import net.ccbluex.liquidbounce.render.engine.type.BoundingBox2s
+import net.ccbluex.liquidbounce.utils.client.gpuDevice
 import java.awt.AlphaComposite
 import java.awt.Color
 import java.awt.Dimension
@@ -30,96 +31,60 @@ import java.awt.Point
 import java.awt.RenderingHints
 import java.awt.font.FontRenderContext
 import java.awt.font.GlyphMetrics
-import java.awt.font.LineMetrics
 import java.awt.geom.AffineTransform
-import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
-
-@JvmRecord
-data class BoundingBox2f(val xMin: Float, val yMin: Float, val xMax: Float, val yMax: Float) {
-    constructor(rect: Rectangle2D) : this(
-        rect.minX.toFloat(),
-        rect.minY.toFloat(),
-        rect.maxX.toFloat(),
-        rect.maxY.toFloat()
-    )
-
-    fun contains(x: Float, y: Float): Boolean {
-        return x in xMin..xMax && y in yMin..yMax
-    }
-
-    val width: Float
-        get() = xMax - xMin
-
-    val height: Float
-        get() = yMax - yMin
-}
-
-@JvmRecord
-data class BoundingBox2s(val min: UV2f, val max: UV2f) {
-    constructor(rect: BoundingBox2f) : this(
-        UV2f(
-            rect.xMin,
-            rect.yMin
-        ),
-        UV2f(
-            rect.xMax,
-            rect.yMax
-        )
-    )
-}
 
 /**
  * Contains information about the placement of characters in a bitmap
  * and how they are rendered
  */
 @JvmRecord
-data class GlyphRenderInfo(
+data class RasterizedGlyph(
     /**
-     * Which char does this glyph represent?
+     * Which Unicode codepoint does this glyph represent?
      */
-    val char: Char,
+    val codepoint: Int,
     /**
-     * The location of the Glyph on the sprite, may be null if the glyph is a whitespace
+     * The glyph's slot on the atlas, padding included. Null for whitespace.
      */
     val atlasLocation: GlyphAtlasLocation?,
     /**
-     * The bounds of the rendered glyph. Used for rendering.
+     * Bounds of the drawn quad relative to the pen position, the glyph plus its atlas padding.
      */
     val glyphBounds: BoundingBox2f,
-    val layoutInfo: GlyphLayoutInfo
+    val advance: GlyphAdvance,
 )
 
 class GlyphAtlasLocation(val pixelBoundingBox: BoundingBox2f, atlasDimensions: Dimension) {
     val uvCoordinatesOnTexture: BoundingBox2s
-    val atlasWidth: Float
-    val atlasHeight: Float
+    val pixelWidth: Float
+    val pixelHeight: Float
 
     init {
-        val atlasWidth = atlasDimensions.width.toFloat()
-        val atlasHeight = atlasDimensions.height.toFloat()
+        val textureWidth = atlasDimensions.width.toFloat()
+        val textureHeight = atlasDimensions.height.toFloat()
 
         this.uvCoordinatesOnTexture = BoundingBox2s(
-            BoundingBox2f(
-                pixelBoundingBox.xMin / atlasWidth,
-                pixelBoundingBox.yMin / atlasHeight,
-                pixelBoundingBox.xMax / atlasWidth,
-                pixelBoundingBox.yMax / atlasHeight
-            )
+            pixelBoundingBox.xMin / textureWidth,
+            pixelBoundingBox.yMin / textureHeight,
+            pixelBoundingBox.xMax / textureWidth,
+            pixelBoundingBox.yMax / textureHeight,
         )
 
-        this.atlasWidth = pixelBoundingBox.xMax - pixelBoundingBox.xMin
-        this.atlasHeight = pixelBoundingBox.yMax - pixelBoundingBox.yMin
+        this.pixelWidth = pixelBoundingBox.xMax - pixelBoundingBox.xMin
+        this.pixelHeight = pixelBoundingBox.yMax - pixelBoundingBox.yMin
     }
 }
 
+@ValueClassCandidate
 @JvmRecord
-data class GlyphLayoutInfo(val useHorizontalBaseline: Boolean, val advanceX: Float, val advanceY: Float)
+data class GlyphAdvance(val advanceX: Float, val advanceY: Float)
 
 abstract class GlyphPage {
-    abstract val texture: DynamicTexture
+    abstract val texture: GlyphAtlasTexture
 
     companion object {
         /**
@@ -131,55 +96,70 @@ abstract class GlyphPage {
         protected val maxTextureSize = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
             // As specified in the OpenGL reference, GL_MAX_TEXTURE_SIZE must be at least 1024.
             // If it is less than that, an error occurred, the 1024 is just a failsafe.
-            max(GL11.glGetInteger(GL11.GL_MAX_TEXTURE_SIZE), 1024)
+            max(gpuDevice.deviceInfo.limits().maxTextureSizeForFormat(GpuFormat.R8_UNORM), 1024)
         }
 
-        @JvmStatic
-        protected val fontRendererContext = FontRenderContext(AffineTransform(), true, true)
+        @JvmField
+        internal val fontRendererContext = FontRenderContext(AffineTransform(), true, true)
 
-        protected const val DEFAULT_PADDING: Int = 1
+        /** Java2D's native font scaler is shared by static and dynamic atlas generation. */
+        @JvmField
+        internal val fontRasterizationLock = Any()
+
+        /**
+         * Blank border around every glyph on the atlas. Glyph quads span it, so font_mask.frag can filter
+         * the glyph edges without its taps reaching the next glyph.
+         */
+        protected const val DEFAULT_PADDING: Int = 4
 
         /**
          * Used for the Font Atlas generation
          */
-        class CharacterGenerationInfo(
+        class PendingGlyph(
             val fontGlyph: FontGlyph,
             val glyphMetrics: GlyphMetrics,
-            val lineMetrics: LineMetrics
         ) {
             lateinit var atlasLocation: Point
+
+            private val bounds = glyphMetrics.bounds2D
+            val pixelXMin = floor(bounds.minX).toInt()
+            val pixelYMin = floor(bounds.minY).toInt()
+            val pixelXMax = ceil(bounds.maxX).toInt()
+            val pixelYMax = ceil(bounds.maxY).toInt()
+            val pixelWidth = pixelXMax - pixelXMin
+            val pixelHeight = pixelYMax - pixelYMin
 
             /**
              * The space the character will take up in the atlas (character size + padding)
              */
             val atlasDimension: Dimension
                 get() = Dimension(
-                    ceil(glyphMetrics.bounds2D.width).toInt() + 2,
-                    ceil(glyphMetrics.bounds2D.height).toInt() + 2
+                    pixelWidth + DEFAULT_PADDING * 2,
+                    pixelHeight + DEFAULT_PADDING * 2
                 )
-        }
-
-        /**
-         * Initializes the static values for glyph pages. Has to be called from a thread with an OpenGL context.
-         */
-        fun init() {
-            maxTextureSize.value
         }
 
         @JvmStatic
         protected fun createBufferedImageWithDimensions(atlasDimensions: Dimension) =
-            BufferedImage(atlasDimensions.width, atlasDimensions.height, BufferedImage.TYPE_INT_ARGB)
+            BufferedImage(atlasDimensions.width, atlasDimensions.height, BufferedImage.TYPE_BYTE_GRAY)
 
         @JvmStatic
         protected fun renderGlyphs(
             atlas: BufferedImage,
-            glyphsToRender: Iterable<CharacterGenerationInfo>,
+            glyphsToRender: Iterable<PendingGlyph>,
         ) {
             // Allocate the atlas texture
             val atlasGraphics = atlas.createGraphics()
 
-            // Enable font anti aliasing
+            // Enable font antialiasing
             atlasGraphics.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            // Draw with the same context the glyphs were measured with. Grayscale AA with fractional metrics loads
+            // glyphs unhinted, so FreeType never reaches its autohinter, whose HarfBuzz calls crash once LWJGL's
+            // FreeType is loaded. Fixes https://github.com/CCBlueX/LiquidBounce/issues/9056
+            atlasGraphics.setRenderingHint(
+                RenderingHints.KEY_FRACTIONALMETRICS,
+                RenderingHints.VALUE_FRACTIONALMETRICS_ON
+            )
 
             val glyphsByFont = glyphsToRender.groupBy { it.fontGlyph.font }
 
@@ -188,8 +168,8 @@ abstract class GlyphPage {
                 atlasGraphics.font = font.awtFont
 
                 // Draw glyphs onto the image
-                for (characterInfo in glyphs) {
-                    renderGlyphOnAtlas(characterInfo, atlasGraphics)
+                for (pendingGlyph in glyphs) {
+                    renderGlyphOnAtlas(pendingGlyph, atlasGraphics)
                 }
 
             }
@@ -197,83 +177,81 @@ abstract class GlyphPage {
             atlasGraphics.dispose()
         }
 
-        private fun renderGlyphOnAtlas(characterInfo: CharacterGenerationInfo, atlasGraphics: Graphics2D) {
+        private fun renderGlyphOnAtlas(pendingGlyph: PendingGlyph, atlasGraphics: Graphics2D) {
             // Whitespaces are not placed, so they are not rendered
-            if (characterInfo.glyphMetrics.isWhitespace) {
+            if (pendingGlyph.glyphMetrics.isWhitespace) {
                 return
             }
 
             atlasGraphics.paint = Color(0, 0, 0, 0)
-            atlasGraphics.composite = AlphaComposite.getInstance(AlphaComposite.CLEAR)
+            atlasGraphics.composite = AlphaComposite.Clear
             atlasGraphics.fillRect(
-                characterInfo.atlasLocation.x,
-                characterInfo.atlasLocation.y,
-                characterInfo.atlasDimension.width,
-                characterInfo.atlasDimension.height
+                pendingGlyph.atlasLocation.x,
+                pendingGlyph.atlasLocation.y,
+                pendingGlyph.atlasDimension.width,
+                pendingGlyph.atlasDimension.height
             )
             atlasGraphics.paint = Color.white
-            atlasGraphics.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER)
+            atlasGraphics.composite = AlphaComposite.SrcOver
 
             // Draw the character to the atlas, offset by start of the character + a pixel padding
-            atlasGraphics.drawString(
-                characterInfo.fontGlyph.codepoint.toString(),
-                characterInfo.atlasLocation.x - characterInfo.glyphMetrics.bounds2D.x.toInt() + 1,
-                characterInfo.atlasLocation.y - characterInfo.glyphMetrics.bounds2D.y.toInt() + 1
-            )
+            synchronized(fontRasterizationLock) {
+                val character = Character.toString(pendingGlyph.fontGlyph.codepoint)
+                val baselineX = pendingGlyph.atlasLocation.x - pendingGlyph.pixelXMin + DEFAULT_PADDING
+                val baselineY = pendingGlyph.atlasLocation.y - pendingGlyph.pixelYMin + DEFAULT_PADDING
+
+                atlasGraphics.drawString(character, baselineX, baselineY)
+            }
         }
 
         @JvmStatic
-        protected fun createGlyphFromGenerationInfo(
-            it: CharacterGenerationInfo,
+        protected fun createRasterizedGlyph(
+            it: PendingGlyph,
             atlasDimensions: Dimension
-        ): GlyphRenderInfo {
+        ): RasterizedGlyph {
             val atlasLocation = if (!it.glyphMetrics.isWhitespace) {
                 val x = it.atlasLocation.x.toFloat()
                 val y = it.atlasLocation.y.toFloat()
+                val slot = it.atlasDimension
 
-                val boundingBox = BoundingBox2f(
-                    x,
-                    y,
-                    (x + ceil(it.glyphMetrics.bounds2D.width.toFloat()) + DEFAULT_PADDING),
-                    (y + ceil(it.glyphMetrics.bounds2D.height.toFloat()) + DEFAULT_PADDING)
-                )
-
-                GlyphAtlasLocation(boundingBox, atlasDimensions)
+                GlyphAtlasLocation(BoundingBox2f(x, y, x + slot.width, y + slot.height), atlasDimensions)
             } else {
                 null
             }
 
-            return GlyphRenderInfo(
+            return RasterizedGlyph(
                 it.fontGlyph.codepoint,
                 atlasLocation = atlasLocation,
-                glyphBounds = BoundingBox2f(it.glyphMetrics.bounds2D),
-                layoutInfo = GlyphLayoutInfo(
-                    useHorizontalBaseline = false, // TODO Find this out
+                glyphBounds = BoundingBox2f(
+                    (it.pixelXMin - DEFAULT_PADDING).toFloat(),
+                    (it.pixelYMin - DEFAULT_PADDING).toFloat(),
+                    (it.pixelXMax + DEFAULT_PADDING).toFloat(),
+                    (it.pixelYMax + DEFAULT_PADDING).toFloat(),
+                ),
+                advance = GlyphAdvance(
                     advanceX = it.glyphMetrics.advanceX,
-                    advanceY = it.glyphMetrics.advanceY
+                    advanceY = it.glyphMetrics.advanceY,
                 )
             )
         }
 
         @JvmStatic
-        protected fun createCharacterCreationInfo(it: FontGlyph): CharacterGenerationInfo? {
-            val font = it.font.awtFont
+        protected fun createPendingGlyph(it: FontGlyph): PendingGlyph? =
+            synchronized(fontRasterizationLock) {
+                val font = it.font.awtFont
 
-            if (!font.canDisplay(it.codepoint)) {
-                return null
+                if (!font.canDisplay(it.codepoint)) {
+                    return@synchronized null
+                }
+
+                val charString = Character.toString(it.codepoint)
+                val glyphVector = font.createGlyphVector(fontRendererContext, charString)
+                val glyph = glyphVector.getGlyphMetrics(0)
+
+                PendingGlyph(it, glyph)
             }
-
-            val charString = it.codepoint.toString()
-            val glyphVector = font.createGlyphVector(fontRendererContext, charString)
-
-            val lineMetrics = font.getLineMetrics(charString, fontRendererContext)
-            val glyph = glyphVector.getGlyphMetrics(0)
-
-            return CharacterGenerationInfo(it, glyph, lineMetrics)
-        }
     }
 }
 
 @JvmRecord
-data class FontGlyph(val codepoint: Char, val font: FontId)
-
+data class FontGlyph(val codepoint: Int, val font: FontId)

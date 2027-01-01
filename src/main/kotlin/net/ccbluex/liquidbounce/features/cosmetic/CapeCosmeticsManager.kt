@@ -19,15 +19,16 @@
 package net.ccbluex.liquidbounce.features.cosmetic
 
 import com.mojang.authlib.GameProfile
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import net.ccbluex.liquidbounce.LiquidBounce
-import net.ccbluex.liquidbounce.api.core.withScope
-import net.ccbluex.liquidbounce.api.models.cosmetics.Cosmetic
+import net.ccbluex.liquidbounce.api.core.ioScope
 import net.ccbluex.liquidbounce.api.models.cosmetics.CosmeticCategory
-import net.ccbluex.liquidbounce.api.services.cosmetics.CapeApi
+import net.ccbluex.liquidbounce.api.services.cosmetics.CosmeticApi
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.DisconnectEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.utils.client.clientLogger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.render.registerTexture
 import net.minecraft.resources.Identifier
@@ -37,6 +38,8 @@ import java.util.function.Consumer
  * A cape cosmetic manager
  */
 object CapeCosmeticsManager : EventListener {
+
+    private val logger = clientLogger("CapeCosmeticsManager")
 
     /**
      * Cached capes
@@ -54,53 +57,57 @@ object CapeCosmeticsManager : EventListener {
      * @param player The player to load the cape for
      * @param callback The callback to call with the cape texture identifier
      */
-    fun loadPlayerCape(player: GameProfile, callback: Consumer<Identifier>) {
-        withScope {
-            runCatching {
-                val uuid = player.id
+    fun loadPlayerCape(player: GameProfile, callback: Consumer<Identifier>) =
+        loadPlayerTexture(player, CosmeticCategory.CAPE, callback)
 
-                CosmeticService.fetchCosmetic(uuid, CosmeticCategory.CAPE) { cosmetic ->
-                    // Get url of cape from cape service
-                    val name = getCapeName(cosmetic) ?: return@fetchCosmetic
+    /**
+     * Loads a custom elytra, a texture in the cape layout
+     */
+    fun loadPlayerElytra(player: GameProfile, callback: Consumer<Identifier>) =
+        loadPlayerTexture(player, CosmeticCategory.ELYTRA, callback)
 
-                    // Check if the cape is cached
-                    val cachedCapeId = cachedCapes[name]
-                    if (cachedCapeId != null) {
-                        LiquidBounce.logger.info("Successfully loaded cached cape for ${player.name}")
-                        callback.accept(cachedCapeId)
-                        return@fetchCosmetic
+    private fun loadPlayerTexture(player: GameProfile, category: CosmeticCategory, callback: Consumer<Identifier>) {
+        ioScope.launch {
+            val uuid = player.id
+
+            // Asked once per player, so it waits for the carriers to be up to date
+            CosmeticService.refreshCarriers()
+
+            CosmeticService.fetchCosmetic(uuid, category) { cosmetic ->
+                // Get url of cape from cape service
+                val name = cosmetic.style ?: return@fetchCosmetic
+
+                // Check if the cape is cached
+                val cachedCapeId = cachedCapes[name]
+                if (cachedCapeId != null) {
+                    logger.info("Successfully loaded cached $category texture for ${player.name}")
+                    callback.accept(cachedCapeId)
+                    return@fetchCosmetic
+                }
+
+                // Request cape texture
+                val nativeImage = runCatching {
+                    runBlocking {
+                        CosmeticApi.getCape(name)
                     }
+                }.getOrNull() ?: return@fetchCosmetic
 
-                    // Request cape texture
-                    val nativeImageBackedTexture = runCatching {
-                        runBlocking {
-                            CapeApi.getCape(name)
-                        }
-                    }.getOrNull() ?: return@fetchCosmetic
+                logger.info("Successfully loaded $category texture for ${player.name}")
 
-                    LiquidBounce.logger.info("Successfully loaded cape for ${player.name}")
+                val id = LiquidBounce.identifier("cape-$name")
 
-                    val id = LiquidBounce.identifier("cape-$name")
+                mc.execute {
+                    // Register cape texture
+                    nativeImage.registerTexture(id)
 
-                    mc.execute {
-                        // Register cape texture
-                        nativeImageBackedTexture.registerTexture(id)
+                    // Cache cape texture
+                    cachedCapes[name] = id
 
-                        // Cache cape texture
-                        cachedCapes[name] = id
-
-                        // Return cape texture
-                        callback.accept(id)
-                    }
+                    // Return cape texture
+                    callback.accept(id)
                 }
             }
         }
-    }
-
-    private fun getCapeName(cosmetic: Cosmetic): String? {
-        // Check if cosmetic is a cape
-        if (cosmetic.category != CosmeticCategory.CAPE) return null
-        return cosmetic.extra
     }
 
     @Suppress("unused")

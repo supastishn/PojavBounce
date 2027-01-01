@@ -18,39 +18,49 @@
  */
 package net.ccbluex.liquidbounce.utils.math
 
+import it.unimi.dsi.fastutil.doubles.Double2DoubleFunction
 import it.unimi.dsi.fastutil.doubles.DoubleDoublePair
 
 /**
- * Finds the minimum between min and max.
+ * Finds the minimum of a unimodal function between [from] and [to].
+ * Stops at [minDelta] or when floating-point precision prevents further bisection.
  */
-inline fun findFunctionMinimumByBisect(
+fun findFunctionMinimumByBisect(
     from: Double,
     to: Double,
     minDelta: Double = 1E-4,
-    function: (Double) -> Double
+    function: Double2DoubleFunction,
 ): DoubleDoublePair {
+    require(from.isFinite() && to.isFinite()) { "Search interval must be finite" }
+    require(from <= to) { "Search interval must satisfy from <= to" }
+    require(minDelta.isFinite() && minDelta > 0.0) { "minDelta must be finite and greater than 0" }
+
     var lowerBound = from
     var upperBound = to
 
-    var t = 0
-
     while (upperBound - lowerBound > minDelta) {
-        val mid = (lowerBound + upperBound) / 2
+        val mid = bisectMidpoint(lowerBound, upperBound)
+        if (mid == lowerBound || mid == upperBound) {
+            break
+        }
 
-        val leftValue = function((lowerBound + mid) / 2)
-        val rightValue = function((mid + upperBound) / 2)
+        val leftValue = function.get(bisectMidpoint(lowerBound, mid))
+        val rightValue = function.get(bisectMidpoint(mid, upperBound))
 
         if (leftValue < rightValue) {
             upperBound = mid
         } else {
             lowerBound = mid
         }
-
-        t++
     }
 
-    val x = (lowerBound + upperBound) / 2
-    val y = function(x)
+    val x = bisectMidpoint(lowerBound, upperBound)
+    val y = function.get(x)
 
     return DoubleDoublePair.of(x, y)
+}
+
+private fun bisectMidpoint(from: Double, to: Double): Double {
+    val width = to - from
+    return if (width.isFinite()) from + width * 0.5 else from * 0.5 + to * 0.5
 }

@@ -19,33 +19,37 @@
 
 package net.ccbluex.liquidbounce.features.account
 
-import com.mojang.authlib.yggdrasil.YggdrasilEnvironment
-import com.mojang.authlib.yggdrasil.YggdrasilUserApiService
-import net.ccbluex.liquidbounce.authlib.account.AlteningAccount
-import net.ccbluex.liquidbounce.authlib.account.CrackedAccount
-import net.ccbluex.liquidbounce.authlib.account.MicrosoftAccount
-import net.ccbluex.liquidbounce.authlib.account.MinecraftAccount
-import net.ccbluex.liquidbounce.authlib.account.SessionAccount
-import net.ccbluex.liquidbounce.authlib.yggdrasil.clientIdentifier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import net.ccbluex.liquidbounce.api.core.ioScope
 import net.ccbluex.liquidbounce.config.ConfigSystem
+import net.ccbluex.liquidbounce.config.types.Config
 import net.ccbluex.liquidbounce.config.types.ValueType
-import net.ccbluex.liquidbounce.config.types.nesting.Configurable
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.AccountManagerAdditionResultEvent
 import net.ccbluex.liquidbounce.event.events.AccountManagerLoginResultEvent
 import net.ccbluex.liquidbounce.event.events.AccountManagerRemovalResultEvent
 import net.ccbluex.liquidbounce.event.events.SessionEvent
+import net.ccbluex.liquidbounce.injection.mixins.realms.MixinRealmsAvailabilityAccessor
+import net.ccbluex.liquidbounce.injection.mixins.realms.MixinRealmsClientAccessor
+import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager
+import net.ccbluex.liquidbounce.integration.screen.impl.MicrosoftLoginScreen
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.with
 import net.minecraft.client.multiplayer.ProfileKeyPairManager
-import java.net.Proxy
-import java.util.Optional
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @Suppress("TooManyFunctions")
-object AccountManager : Configurable("Accounts"), EventListener {
+object AccountManager : Config("Accounts"), EventListener {
 
     val accounts by list(name, mutableListOf<MinecraftAccount>(), ValueType.ACCOUNT)
 
@@ -65,342 +69,442 @@ object AccountManager : Configurable("Accounts"), EventListener {
         }
     }
 
-    fun loginAccount(id: Int) {
+    suspend fun loginAccount(id: Int) {
         if (!loggingIn.compareAndSet(false, true)) {
             EventManager.callEvent(AccountManagerLoginResultEvent(error = "Logging in already started!"))
             return
         }
 
-        val account = accounts.getOrNull(id) ?: run {
-            EventManager.callEvent(AccountManagerLoginResultEvent(error = "Account not found!"))
-            return
-        }
-        loginDirectAccount(account)
-        loggingIn.set(false)
-    }
-
-    fun loginDirectAccount(account: MinecraftAccount) = try {
-        logger.info("Start logging in with username '${account.profile?.username}'")
-        val (compatSession, service) = account.login()
-        val session = SessionWithService(
-            compatSession.username, compatSession.uuid, compatSession.token,
-            Optional.empty(),
-            Optional.of(clientIdentifier),
-            AccountService.getService(account)
-        )
-
-        val profileKeys = runCatching {
-            // In this case the environment doesn't matter, as it is only used for the profile key
-            val environment = YggdrasilEnvironment.PROD.environment
-            val userAuthenticationService = YggdrasilUserApiService(session.accessToken, Proxy.NO_PROXY, environment)
-            ProfileKeyPairManager.create(userAuthenticationService, session, mc.gameDirectory.toPath())
-        }.onFailure {
-            logger.error("Failed to create profile keys for ${session.name} due to ${it.message}")
-        }.getOrDefault(ProfileKeyPairManager.EMPTY_KEY_MANAGER)
-
-        mc.user = session
-        mc.services = mc.services.with(
-            service.createMinecraftSessionService(),
-            service.servicesKeySet,
-            service.createProfileRepository(),
-        )
-        mc.profileKeyPairManager = profileKeys
-
-        EventManager.callEvent(SessionEvent(session))
-        EventManager.callEvent(AccountManagerLoginResultEvent(username = account.profile?.username))
-    } catch (e: Exception) {
-        logger.error("Failed to login into account", e)
-        EventManager.callEvent(AccountManagerLoginResultEvent(error = e.message ?: "Unknown error"))
-    }
-
-    /**
-     * Cracked account. This can only be used to join cracked servers and not premium servers.
-     */
-    fun newCrackedAccount(username: String, online: Boolean = false) {
-        if (username.isEmpty()) {
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is empty!"))
-            return
-        }
-
-        if (username.length > 16) {
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is too long!"))
-            return
-        }
-
-        // Check if account already exists
-        if (accounts.any { it.profile?.username.equals(username, true) }) {
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Account already exists!"))
-            return
-        }
-
-        // Create new cracked account
-        accounts += CrackedAccount(username, online).also { it.refresh() }
-
-        // Store configurable
-        ConfigSystem.store(this@AccountManager)
-
-        EventManager.callEvent(AccountManagerAdditionResultEvent(username = username))
-    }
-
-    fun loginCrackedAccount(username: String, online: Boolean = false) {
-        if (username.isEmpty()) {
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is empty!"))
-            return
-        }
-
-        if (username.length > 16) {
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is too long!"))
-            return
-        }
-
-        val account = CrackedAccount(username, online).also { it.refresh() }
-        loginDirectAccount(account)
-    }
-
-    fun loginSessionAccount(token: String) {
-        val account = SessionAccount(token).also { it.refresh() }
-        loginDirectAccount(account)
-    }
-
-    /**
-     * Cache microsoft login server
-     */
-    private var activeUrl: String? = null
-
-    fun newMicrosoftAccount(url: (String) -> Unit) {
-        // Prevents you from starting multiple login attempts
-        val activeUrl = activeUrl
-        if (activeUrl != null) {
-            url(activeUrl)
-            return
-        }
-
-        runCatching {
-            newMicrosoftAccount(url = {
-                this.activeUrl = it
-
-                url(it)
-            }, success = { account ->
-                val profile = account.profile
-                if (profile == null) {
-                    logger.error("Failed to get profile")
-                    EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Failed to get profile"))
-                    return@newMicrosoftAccount
-                }
-
-                EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.username))
-                this.activeUrl = null
-            }, error = { errorString ->
-                logger.error("Failed to create new account: $errorString")
-
-                EventManager.callEvent(AccountManagerAdditionResultEvent(error = errorString))
-                this.activeUrl = null
-            })
-        }.onFailure {
-            logger.error("Failed to create new account", it)
-
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Unknown error"))
-            this.activeUrl = null
-        }
-    }
-
-    /**
-     * Create a new Microsoft Account using the OAuth2 flow which opens a browser window to authenticate the user
-     */
-    private fun newMicrosoftAccount(url: (String) -> Unit, success: (account: MicrosoftAccount) -> Unit,
-                                    error: (error: String) -> Unit) {
-        MicrosoftAccount.buildFromOpenBrowser(object : MicrosoftAccount.OAuthHandler {
-
-            /**
-             * Called when the user has cancelled the authentication process or the thread has been interrupted
-             */
-            override fun authError(error: String) {
-                // Oh no, something went wrong. Callback with error.
-                logger.error("Failed to login: $error")
-                error(error)
+        try {
+            val account = withContext(Dispatchers.Main) { accounts.getOrNull(id) } ?: run {
+                EventManager.callEvent(AccountManagerLoginResultEvent(error = "Account not found!"))
+                return
             }
 
-            /**
-             * Called when the user has completed authentication
-             */
-            override fun authResult(account: MicrosoftAccount) {
-                // Yay, it worked! Callback with account.
-                logger.info("Logged in as new account ${account.profile?.username}")
+            loginDirectAccount(account)
+        } finally {
+            loggingIn.set(false)
+        }
+    }
 
-                val existingAccount = accounts.find {
-                    it.type == account.type && it.profile?.username == account.profile?.username
-                }
+    suspend fun loginDirectAccount(account: MinecraftAccount) = try {
+        logger.info("Start logging in with username '${account.username}'")
+        val wasRejected = account.isRejected
+        val loginResult = withContext(Dispatchers.IO) { runCatching { account.login() } }
 
-                if (existingAccount != null) {
-                    // Replace existing account
-                    accounts[accounts.indexOf(existingAccount)] = account
-                } else {
-                    // Add account to list of accounts
-                    accounts += account
-                }
-
-                runCatching {
-                    success(account)
-                }.onFailure {
-                    logger.error("Internal error", it)
-                }
-
-                // Store configurable
+        withContext(Dispatchers.Main) {
+            if (account.isRejected != wasRejected && account in accounts) {
                 ConfigSystem.store(this@AccountManager)
             }
-
-            /**
-             * Called when the server has prepared the user for authentication
-             */
-            override fun openUrl(url: String) {
-                url(url)
-            }
-
-        })
-    }
-
-    fun newAlteningAccount(accountToken: String) = runCatching {
-        accounts += AlteningAccount.fromToken(accountToken).apply {
-            val profile = this.profile
-
-            if (profile == null) {
-                EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Failed to get profile"))
-                return@runCatching
-            }
-
-            EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.username))
         }
 
-        // Store configurable
-        ConfigSystem.store(this@AccountManager)
-    }.onFailure {
-        logger.error("Failed to login into altening account (for add-process)", it)
-        EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Unknown error"))
-    }
+        val (session, service) = loginResult.getOrThrow()
 
-    fun generateAlteningAccount(apiToken: String) = runCatching {
-        if (apiToken.isEmpty()) {
-            error("Altening API Token is empty!")
+        // TheAltening tokens cannot be used with Mojang's profile-key API.
+        val profileKeys = if (account.service == AccountService.THEALTENING) {
+            ProfileKeyPairManager.EMPTY_KEY_MANAGER
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val userAuthenticationService = service.createUserApiService(session.accessToken)
+                    ProfileKeyPairManager.create(userAuthenticationService, session, mc.gameDirectory.toPath())
+                }.onFailure {
+                    logger.error("Failed to create profile keys for ${session.name} due to ${it.message}")
+                }.getOrDefault(ProfileKeyPairManager.EMPTY_KEY_MANAGER)
+            }
         }
 
-        val account = AlteningAccount.generateAccount(apiToken)
-        accounts += account
+        withContext(Dispatchers.Main) {
+            mc.user = session
+            mc.services = mc.services.with(
+                sessionService = account.createMinecraftSessionService(service),
+                servicesKeySet = service.servicesKeySet,
+                profileRepository = service.createProfileRepository(),
+            )
+            mc.profileKeyPairManager = profileKeys
+            invalidateRealms()
 
-        // Store configurable
-        ConfigSystem.store(this@AccountManager)
+            EventManager.callEvent(SessionEvent(session))
+            EventManager.callEvent(AccountManagerLoginResultEvent(username = account.username))
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logger.error("Failed to login into account", e)
+        withContext(Dispatchers.Main) {
+            EventManager.callEvent(AccountManagerLoginResultEvent(error = e.message ?: "Unknown error"))
+        }
+    }
 
-        account
-    }.onFailure {
-        logger.error("Failed to generate altening account", it)
-        EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Unknown error"))
-    }.onSuccess {
-        val profile = it.profile
+    /**
+     * Cannot join premium servers.
+     */
+    suspend fun newCrackedAccount(username: String, online: Boolean = false) {
+        if (username.isEmpty()) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is empty!"))
+            return
+        }
 
+        if (username.length > 16) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is too long!"))
+            return
+        }
+
+        val account = withContext(Dispatchers.IO) {
+            CrackedAccount(username, online).apply { refresh() }
+        }
+
+        withContext(Dispatchers.Main) {
+            if (accounts.any { it.username.equals(username, true) }) {
+                EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Account already exists!"))
+                return@withContext
+            }
+
+            accounts += account
+
+            ConfigSystem.store(this@AccountManager)
+
+            EventManager.callEvent(AccountManagerAdditionResultEvent(username = username))
+        }
+    }
+
+    suspend fun loginCrackedAccount(username: String, online: Boolean = false) {
+        if (username.isEmpty()) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is empty!"))
+            return
+        }
+
+        if (username.length > 16) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Username is too long!"))
+            return
+        }
+
+        val account = withContext(Dispatchers.IO) {
+            CrackedAccount(username, online).apply { refresh() }
+        }
+
+        loginDirectAccount(account)
+    }
+
+    suspend fun loginSessionAccount(token: String) {
+        loginDirectAccount(buildFromToken(token))
+    }
+
+    private suspend fun buildFromToken(token: String) = withContext(Dispatchers.IO) {
+        if (token.startsWith("M.")) {
+            MicrosoftAccount.buildFromRefreshToken(token)
+        } else {
+            SessionAccount.fromToken(token)
+        }
+    }
+
+    /**
+     * Re-triggering the device code flow while one is running re-shows this URL instead of asking
+     * Microsoft for a new code.
+     */
+    private val activeDeviceCode = AtomicReference<CompletableDeferred<String>?>()
+
+    /**
+     * Guards the WebView and credentials flows only - the device code flow uses [activeDeviceCode].
+     */
+    private val microsoftLoginInProgress = AtomicBoolean(false)
+
+    /**
+     * Hands the verification URL to [url] as soon as it is known; the account itself is created
+     * once the user signs in elsewhere, surfaced via [AccountManagerAdditionResultEvent].
+     */
+    fun newMicrosoftAccountViaDeviceCode(url: (String) -> Unit) {
+        val request = activeDeviceCodeRequest()
+        ioScope.launch(CoroutineName("microsoft-account-device-code")) { url(request.await()) }
+    }
+
+    private fun activeDeviceCodeRequest(): CompletableDeferred<String> {
+        while (true) {
+            activeDeviceCode.get()?.let { return it }
+
+            val request = CompletableDeferred<String>()
+            if (activeDeviceCode.compareAndSet(null, request)) {
+                ioScope.launch(CoroutineName("microsoft-account-device-code")) { runDeviceCodeFlow(request) }
+                return request
+            }
+        }
+    }
+
+    private suspend fun runDeviceCodeFlow(request: CompletableDeferred<String>) {
+        try {
+            runCatching {
+                MicrosoftAccount.buildFromDeviceCode(onDeviceCode = { code ->
+                    request.complete(code.directVerificationUri)
+                })
+            }.onSuccess {
+                handleNewMicrosoftAccount(it)
+            }.onFailure {
+                logger.error("Failed to create new account", it)
+                EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Unknown error"))
+            }
+        } finally {
+            activeDeviceCode.compareAndSet(request, null)
+            request.cancel()
+        }
+    }
+
+    /**
+     * Runs asynchronously; the result is surfaced via [AccountManagerAdditionResultEvent].
+     */
+    fun newMicrosoftAccountViaWebView() {
+        if (!microsoftLoginInProgress.compareAndSet(false, true)) {
+            EventManager.callEvent(
+                AccountManagerAdditionResultEvent(error = "A Microsoft sign-in is already in progress!")
+            )
+            return
+        }
+
+        // The login has to run in a browser we control, both to read the redirect back and to keep the
+        // Microsoft session out of the client's cookie store.
+        if (BrowserBackendManager.backend?.takeIf { it.isInitialized && it.supportsIncognito } == null) {
+            microsoftLoginInProgress.set(false)
+            EventManager.callEvent(
+                AccountManagerAdditionResultEvent(error = "The browser is not available, use another sign-in method")
+            )
+            return
+        }
+
+        ioScope.launch(CoroutineName("microsoft-account-webview")) {
+            runCatching {
+                MicrosoftAccount.buildFromWebView(
+                    onOpen = { service ->
+                        val url = service.authenticationUrl.toString()
+                        mc.execute {
+                            mc.gui.setScreen(MicrosoftLoginScreen(url, service, mc.gui.screen()))
+                        }
+                    },
+                    onClose = {
+                        mc.execute { (mc.gui.screen() as? MicrosoftLoginScreen)?.onClose() }
+                    },
+                )
+            }.onSuccess {
+                handleNewMicrosoftAccount(it)
+            }.onFailure {
+                logger.error("Failed to create new account", it)
+                EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Unknown error"))
+            }
+        }.invokeOnCompletion { microsoftLoginInProgress.set(false) }
+    }
+
+    /**
+     * Does not support accounts with two-factor authentication enabled. Runs asynchronously; the result is
+     * surfaced via [AccountManagerAdditionResultEvent].
+     */
+    fun newMicrosoftAccountViaCredentials(email: String, password: String) {
+        if (email.isEmpty() || password.isEmpty()) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Email and password are required!"))
+            return
+        }
+
+        if (!microsoftLoginInProgress.compareAndSet(false, true)) {
+            EventManager.callEvent(
+                AccountManagerAdditionResultEvent(error = "A Microsoft sign-in is already in progress!")
+            )
+            return
+        }
+
+        ioScope.launch(CoroutineName("microsoft-account-credentials")) {
+            runCatching {
+                MicrosoftAccount.buildFromCredentials(email, password)
+            }.onSuccess {
+                handleNewMicrosoftAccount(it)
+            }.onFailure {
+                logger.error("Failed to create new account", it)
+                EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Unknown error"))
+            }
+        }.invokeOnCompletion { microsoftLoginInProgress.set(false) }
+    }
+
+    fun newMicrosoftAccountViaCookieFile(path: Path) {
+        if (!Files.isRegularFile(path)) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Cookie file not found!"))
+            return
+        }
+
+        val bytes = runCatching {
+            if (Files.size(path) > MAX_COOKIE_FILE_BYTES) {
+                error("Cookie file is too large!")
+            }
+            Files.readAllBytes(path)
+        }.getOrElse {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = it.message ?: "Failed to read file"))
+            return
+        }
+        newMicrosoftAccountViaCookies(path.fileName.toString(), bytes)
+    }
+
+    fun newMicrosoftAccountViaCookies(fileName: String, fileBytes: ByteArray) {
+        if (fileBytes.size > MAX_COOKIE_FILE_BYTES) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Cookie file is too large!"))
+            return
+        }
+
+        if (!microsoftLoginInProgress.compareAndSet(false, true)) {
+            EventManager.callEvent(
+                AccountManagerAdditionResultEvent(error = "A Microsoft sign-in is already in progress!")
+            )
+            return
+        }
+
+        ioScope.launch(CoroutineName("microsoft-account-cookie")) {
+            try {
+                val entries = parseCookieFile(fileName, fileBytes).ifEmpty { error("No cookies found in file!") }
+                importCookieEntries(entries)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Failed to import cookie account", e)
+                EventManager.callEvent(AccountManagerAdditionResultEvent(error = e.message ?: "Unknown error"))
+            }
+        }.invokeOnCompletion { microsoftLoginInProgress.set(false) }
+    }
+
+    private suspend fun importCookieEntries(entries: List<Pair<String, List<BrowserCookie>>>) {
+        var succeeded = 0
+        var lastError: String? = null
+
+        for ((entryName, cookies) in entries) {
+            runCatching {
+                authenticateWithCookies(cookies)
+            }.onSuccess { account ->
+                succeeded++
+                handleNewMicrosoftAccount(account)
+            }.onFailure { error ->
+                logger.error("Failed to sign in with cookie entry '$entryName'", error)
+                lastError = error.message ?: "Unknown error"
+            }
+        }
+
+        if (succeeded == 0) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = lastError ?: "Cookie sign-in failed"))
+        }
+    }
+
+    private suspend fun handleNewMicrosoftAccount(account: MinecraftAccount) = withContext(Dispatchers.Main) {
+        val profile = account.profile
         if (profile == null) {
+            logger.error("Failed to get profile")
             EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Failed to get profile"))
-            return@onSuccess
+            return@withContext
         }
 
-        EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.username))
+        logger.info("Logged in as new account ${account.username}")
+
+        val existingIndex = accounts.indexOfFirst {
+            it.service == account.service && it.username == account.username
+        }
+
+        if (existingIndex != -1) {
+            accounts[existingIndex] = account
+        } else {
+            accounts += account
+        }
+
+        ConfigSystem.store(this@AccountManager)
+
+        EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.name))
     }
 
-    fun restoreInitial() {
+    suspend fun newAlteningAccount(accountToken: String) {
+        try {
+            val account = withContext(Dispatchers.IO) {
+                AlteningAccount.fromToken(accountToken)
+            }
+
+            withContext(Dispatchers.Main) {
+                val profile = account.profile
+
+                if (profile == null) {
+                    EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Failed to get profile"))
+                    return@withContext
+                }
+
+                accounts += account
+
+                ConfigSystem.store(this@AccountManager)
+
+                EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.name))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error("Failed to login into altening account (for add-process)", e)
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = e.message ?: "Unknown error"))
+        }
+    }
+
+    suspend fun generateAlteningAccount(apiToken: String) {
+        if (apiToken.isEmpty()) {
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Altening API Token is empty!"))
+            return
+        }
+
+        try {
+            val account = withContext(Dispatchers.IO) { AlteningAccount.generateAccount(apiToken) }
+
+            withContext(Dispatchers.Main) {
+                val profile = account.profile
+
+                if (profile == null) {
+                    EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Failed to get profile"))
+                    return@withContext
+                }
+
+                accounts += account
+
+                ConfigSystem.store(this@AccountManager)
+
+                EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.name))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error("Failed to generate altening account", e)
+            EventManager.callEvent(AccountManagerAdditionResultEvent(error = e.message ?: "Unknown error"))
+        }
+    }
+
+    suspend fun restoreInitial() = withContext(Dispatchers.Main) {
         val initialSession = initialSession
         mc.user = initialSession.session
         mc.services = mc.services.with(
             initialSession.sessionService ?: mc.services.sessionService
         )
         mc.profileKeyPairManager = initialSession.profileKeys
+        invalidateRealms()
 
         EventManager.callEvent(SessionEvent(mc.user))
         EventManager.callEvent(AccountManagerLoginResultEvent(username = mc.user.name))
     }
 
     /**
-     * Login with a random cracked account using a fully randomized username.
+     * Realms builds its client from the session that was active at the time, keeps it in a static field
+     * and never compares it against the current one, and it never retries an availability check that
+     * failed with an authentication error. Both caches have to be dropped by hand.
      */
-    fun loginRandomCrackedAccount() {
-        val randomUsername = generateRandomUsername()
-        loginCrackedAccount(randomUsername)
+    private fun invalidateRealms() {
+        MixinRealmsClientAccessor.setRealmsClientInstance(null)
+        MixinRealmsAvailabilityAccessor.setFuture(null)
     }
 
-    /**
-     * Generates a fully random username (3-16 characters).
-     * Creates pronounceable random words by alternating consonants and vowels.
-     */
-    private fun generateRandomUsername(): String {
-        val vowels = "aeiou"
-        val consonants = "bcdfghjklmnpqrstvwxyz"
-        val numbers = "0123456789"
-
-        val length = (6..14).random()
-        val sb = StringBuilder()
-
-        // Randomly decide the style
-        when ((0..3).random()) {
-            0 -> {
-                // Pronounceable word (alternating consonants/vowels)
-                val startWithConsonant = (0..1).random() == 0
-                for (i in 0 until length) {
-                    val useConsonant = if (startWithConsonant) i % 2 == 0 else i % 2 == 1
-                    val char = if (useConsonant) consonants.random() else vowels.random()
-                    sb.append(if (i == 0) char.uppercaseChar() else char)
-                }
-            }
-            1 -> {
-                // Random alphanumeric
-                val chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
-                repeat(length) { sb.append(chars.random()) }
-            }
-            2 -> {
-                // Pronounceable + numbers at end
-                val wordLen = (4..10).random()
-                val startWithConsonant = (0..1).random() == 0
-                for (i in 0 until wordLen) {
-                    val useConsonant = if (startWithConsonant) i % 2 == 0 else i % 2 == 1
-                    val char = if (useConsonant) consonants.random() else vowels.random()
-                    sb.append(if (i == 0) char.uppercaseChar() else char)
-                }
-                repeat((1..4).random()) { sb.append(numbers.random()) }
-            }
-            3 -> {
-                // Two pronounceable syllables combined
-                repeat(2) {
-                    val syllableLen = (2..5).random()
-                    val startWithConsonant = (0..1).random() == 0
-                    for (i in 0 until syllableLen) {
-                        val useConsonant = if (startWithConsonant) i % 2 == 0 else i % 2 == 1
-                        val char = if (useConsonant) consonants.random() else vowels.random()
-                        sb.append(if (sb.isEmpty()) char.uppercaseChar() else char)
-                    }
-                }
-                if ((0..1).random() == 0) {
-                    repeat((1..3).random()) { sb.append(numbers.random()) }
-                }
-            }
-        }
-
-        // Ensure valid length
-        var result = sb.toString()
-        if (result.length > 16) result = result.take(16)
-        if (result.length < 3) result = result + (100..999).random()
-
-        return result
-    }
-
-    fun favoriteAccount(id: Int) {
+    suspend fun favoriteAccount(id: Int) = withContext(Dispatchers.Main) {
         val account = accounts.getOrNull(id) ?: error("Account not found!")
-        account.favorite()
+        account.favorite = true
         ConfigSystem.store(this@AccountManager)
     }
 
-    fun unfavoriteAccount(id: Int) {
+    suspend fun unfavoriteAccount(id: Int) = withContext(Dispatchers.Main) {
         val account = accounts.getOrNull(id) ?: error("Account not found!")
-        account.unfavorite()
+        account.favorite = false
         ConfigSystem.store(this@AccountManager)
     }
 
-    fun swapAccounts(index1: Int, index2: Int) {
+    suspend fun swapAccounts(index1: Int, index2: Int) = withContext(Dispatchers.Main) {
         val account1 = accounts.getOrNull(index1) ?: error("Account not found!")
         val account2 = accounts.getOrNull(index2) ?: error("Account not found!")
         accounts[index1] = account2
@@ -408,7 +512,7 @@ object AccountManager : Configurable("Accounts"), EventListener {
         ConfigSystem.store(this@AccountManager)
     }
 
-    fun orderAccounts(order: List<Int>) {
+    suspend fun orderAccounts(order: List<Int>) = withContext(Dispatchers.Main) {
         order.map { index -> accounts[index] }
             .forEachIndexed { index, serverInfo ->
                 accounts[index] = serverInfo
@@ -417,22 +521,23 @@ object AccountManager : Configurable("Accounts"), EventListener {
         ConfigSystem.store(this@AccountManager)
     }
 
-    fun removeAccount(id: Int): MinecraftAccount {
-        val account = accounts.removeAt(id).apply { ConfigSystem.store(this@AccountManager) }
-        EventManager.callEvent(AccountManagerRemovalResultEvent(account.profile?.username))
-        return account
+    suspend fun removeAccount(id: Int): MinecraftAccount = withContext(Dispatchers.Main) {
+        accounts.removeAt(id).also {
+            ConfigSystem.store(this@AccountManager)
+            EventManager.callEvent(AccountManagerRemovalResultEvent(it.username))
+        }
     }
 
-    fun newSessionAccount(token: String) {
+    suspend fun newSessionAccount(token: String) {
         if (token.isEmpty()) {
             EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Token is empty!"))
             return
         }
 
-        // Create a new cracked account
-        val account = SessionAccount(token)
-        try {
-            account.refresh()
+        val account: MinecraftAccount = try {
+            buildFromToken(token)
+        } catch (e: CancellationException) {
+            throw e
         } catch (exception: Exception) {
             EventManager.callEvent(AccountManagerAdditionResultEvent(error = exception.message ?: "Unknown error"))
             return
@@ -445,16 +550,16 @@ object AccountManager : Configurable("Accounts"), EventListener {
             return
         }
 
-        // Check if an account already exists
-        if (accounts.any { it.profile?.username.equals(profile.username, true) }) {
-            EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Account already exists!"))
-            return
-        }
+        withContext(Dispatchers.Main) {
+            if (accounts.any { it.username.equals(account.username, true) }) {
+                EventManager.callEvent(AccountManagerAdditionResultEvent(error = "Account already exists!"))
+                return@withContext
+            }
 
-        // Store configurable
-        accounts += account
-        ConfigSystem.store(this@AccountManager)
-        EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.username))
+            accounts += account
+            ConfigSystem.store(this@AccountManager)
+            EventManager.callEvent(AccountManagerAdditionResultEvent(username = profile.name))
+        }
     }
 
 }

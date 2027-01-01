@@ -18,38 +18,38 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.player.offhand
 
-import net.ccbluex.liquidbounce.config.types.nesting.ToggleableConfigurable
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.features.module.modules.player.nofall.ModuleNoFall
+import net.ccbluex.liquidbounce.utils.block.fallDamageMultiplier
 import net.ccbluex.liquidbounce.utils.block.getBlock
 import net.ccbluex.liquidbounce.utils.block.getPotentialSecondBedBlock
 import net.ccbluex.liquidbounce.utils.block.getSortedSphere
-import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.block.isCharged
-import net.ccbluex.liquidbounce.utils.block.isFallDamageBlocking
+import net.ccbluex.liquidbounce.utils.block.stateOrEmpty
 import net.ccbluex.liquidbounce.utils.client.Chronometer
-import net.ccbluex.liquidbounce.utils.entity.FallingPlayer
+import net.ccbluex.liquidbounce.utils.entity.fallingPlayer
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.entity.getEffectiveDamage
 import net.ccbluex.liquidbounce.utils.entity.getExplosionDamageFromEntity
 import net.ccbluex.liquidbounce.utils.entity.isBurrowed
 import net.ccbluex.liquidbounce.utils.entity.isInHole
+import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
-import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
-import net.ccbluex.liquidbounce.utils.inventory.Slots
-import net.ccbluex.liquidbounce.utils.math.toVec3d
+import net.ccbluex.liquidbounce.utils.math.center
 import net.ccbluex.liquidbounce.utils.world.bedRule
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.Pose
 import net.minecraft.world.level.block.BedBlock
 import net.minecraft.world.level.block.RespawnAnchorBlock
+import kotlin.math.sqrt
 
-internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
+internal object Totem : ToggleableValueGroup(ModuleOffhand, "Totem", true) {
 
     /**
      * The totem mode might have a lower switch delay than other items.
      */
-    val switchDelay by int("SwitchDelay", 0, 0..500, "ms")
+    val switchDelay by intRange("SwitchDelay", 0..0, 0..500, "ms")
 
     /**
      * The totem mode might have a higher and separate switch back delay than other items.
@@ -59,7 +59,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
     /**
      * Switch to a totem on low health and back to the original item when the health goes up again.
      */
-    object Health : ToggleableConfigurable(this, "Health", true) {
+    object Health : ToggleableValueGroup(this, "Health", true) {
 
         /**
          * At which health we switch to a totem.
@@ -70,7 +70,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
          * For crystal pvp, allows to have longer a useful item in your offhand if you're not in danger of
          * the main damage source.
          */
-        private object Safety : ToggleableConfigurable(this, "Safety", true) {
+        private object Safety : ToggleableValueGroup(this, "Safety", true) {
             // TODO option for 2x2 and 2x1
 
             /**
@@ -105,7 +105,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
             sphere = BlockPos.ZERO.getSortedSphere(10f)
         }
 
-        private object FallDamage : ToggleableConfigurable(this, "PredictFallDamage", true) {
+        private object FallDamage : ToggleableValueGroup(this, "PredictFallDamage", true) {
 
             val ignoreElytra by boolean("IgnoreElytra", false)
 
@@ -118,11 +118,12 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
                     return 0f
                 }
 
-                val collision = FallingPlayer.fromPlayer(player).findCollision(20)?.pos
-                if (collision != null && !collision.isFallDamageBlocking()) {
+                val collision = player.fallingPlayer().findCollision(20)?.pos
+                val fallDamageMultiplier = collision.fallDamageMultiplier(player)
+                if (fallDamageMultiplier > 0f) {
                     return player.getEffectiveDamage(
                         player.damageSources().fall(),
-                        player.calculateFallDamage(player.fallDistance, 1f).toFloat()
+                        player.calculateFallDamage(player.fallDistance, fallDamageMultiplier).toFloat()
                     )
                 }
 
@@ -147,7 +148,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
                 return true
             }
 
-            if (missingArmor && Slots.Armor.any { it.itemStack.isEmpty }) {
+            if (missingArmor && ArmorItemSlot.entries.any { it.itemStack.isEmpty }) {
                 return true
             }
 
@@ -170,20 +171,25 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
                 allowedDamage = health
             }
 
-            var calculatedDamage = getDamageFromEntities(allowedDamage)
+            return predictedDamage(allowedDamage) >= allowedDamage
+        }
 
-            // the damage would exceed the threshold
+        /**
+         * The damage the player might take from explosions and falling, stops adding up once it reaches
+         * [allowedDamage].
+         */
+        fun predictedDamage(allowedDamage: Float): Float {
+            var calculatedDamage = getDamageFromEntities(allowedDamage)
             if (calculatedDamage >= allowedDamage) {
-                return true
+                return calculatedDamage
             }
 
             calculatedDamage = calculatedDamage.coerceAtLeast(getDamageFromBlocks(allowedDamage))
             if (calculatedDamage >= allowedDamage) {
-                return true
+                return calculatedDamage
             }
 
-            calculatedDamage += FallDamage.getFallDamage()
-            return calculatedDamage >= allowedDamage
+            return calculatedDamage + FallDamage.getFallDamage()
         }
 
         private fun getDamageFromEntities(allowedDamage: Float): Float {
@@ -213,7 +219,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
                 return 0f
             }
 
-            val overworld = !world.bedRule.explodes
+            val overworld = !world.bedRule.destroyOnUse
             val nether = world.respawnAnchorWorks
             val playerPos = player.blockPosition()
             var maxDamage = 0f
@@ -221,7 +227,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
             sphere!!.forEach {
                 val pos = it.offset(playerPos)
                 val block = pos.getBlock()
-                val state = pos.getState()!!
+                val state = pos.stateOrEmpty
 
                 val noBedExplosion = overworld || block !is BedBlock
                 val noAnchorExplosion = nether || block !is RespawnAnchorBlock || !block.isCharged(state)
@@ -232,14 +238,21 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
                 // exclude the block as it gets removed before the explosion happens
                 val exclude = if (noBedExplosion) {
                     // the anchor is just the block itself
-                    arrayOf(pos)
+                    listOf(pos)
                 } else {
                     // a bed consists of two blocks
-                    arrayOf(pos, block.getPotentialSecondBedBlock(state, pos))
+                    listOf(pos, block.getPotentialSecondBedBlock(state, pos))
                 }
 
                 maxDamage = maxDamage.coerceAtLeast(
-                    player.getDamageFromExplosion(pos.toVec3d(), 5f, 10f, 100f, exclude)
+                    player.getDamageFromExplosion(
+                        pos = pos.center,
+                        power = 5f,
+                        explosionRange = 10f,
+                        damageDistance = 100f,
+                        exclude = exclude,
+                        damageSource = player.damageSources().badRespawnPointExplosion(pos.center)
+                    )
                 )
 
                 if (maxDamage >= allowedDamage) {
@@ -252,8 +265,36 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
 
     }
 
+    /**
+     * Shortens [switchDelay] the more danger the player is in: low health, damage [Health] predicts, or a close
+     * enemy.
+     */
+    object Urgency : ToggleableValueGroup(this, "Urgency", false) {
+
+        /**
+         * The share of the delay that is left in the greatest danger.
+         */
+        private val minFactor by float("MinFactor", 0f, 0f..1f)
+        private val range by float("Range", 6f, 1f..16f)
+
+        fun delayFactor() = if (enabled) 1f - danger() * (1f - minFactor) else 1f
+
+        /**
+         * From 0, safe, to 1, in the greatest danger.
+         */
+        private fun danger(): Float {
+            val health = player.health + player.absorptionAmount
+            val damage = Health.predictedDamage(health) / health
+            val enemy = ModuleOffhand.customTargets.findEnemies(0f, range).minOfOrNull { it.rightDouble() }
+                ?.let { 1f - sqrt(it).toFloat() / range } ?: 0f
+
+            return maxOf(1f - health / player.maxHealth, damage, enemy).coerceIn(0f, 1f)
+        }
+
+    }
+
     init {
-        tree(Health)
+        treeAll(Health, TotemMaceDive, Urgency)
     }
 
     /**
@@ -273,7 +314,7 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
             return false
         }
 
-        return Health.healthBelowThreshold()
+        return Health.healthBelowThreshold() || TotemMaceDive.isDiving()
     }
 
     /**
@@ -284,7 +325,6 @@ internal object Totem : ToggleableConfigurable(ModuleOffhand, "Totem", true) {
             return false
         }
 
-        InventoryManager.clickOccurred()
         actions.forEach { it.performAction() }
         return true
     }

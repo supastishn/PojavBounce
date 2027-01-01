@@ -19,38 +19,24 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.player.autobuff.features
 
-import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
-import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.HealthBasedBuff
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.heldSlotForUse
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 
 internal object Gapple : HealthBasedBuff("Gapple") {
 
-    private var forceUseKey = false
+    private val enchanted by boolean("Enchanted", true)
 
     override fun isValidItem(stack: ItemStack, forUse: Boolean): Boolean {
-        return stack.`is`(Items.GOLDEN_APPLE)
+        return stack.`is`(Items.GOLDEN_APPLE) || (enchanted && stack.`is`(Items.ENCHANTED_GOLDEN_APPLE))
     }
+
+    override fun heldSlotFor(slot: HotbarItemSlot) = slot.heldSlotForUse
 
     override suspend fun execute(slot: HotbarItemSlot) {
-        forceUseKey = true
-        tickUntil { !passesRequirements }
-        forceUseKey = false
-    }
-
-    override fun onDisabled() {
-        forceUseKey = false
-        super.onDisabled()
-    }
-
-    @Suppress("unused")
-    private val keyBindIsPressedHandler = handler<KeybindIsPressedEvent> { event ->
-        if (event.keyBinding == mc.options.keyUse && forceUseKey) {
-            event.isPressed = true
-        }
+        holdUse(slot)
     }
 
 }

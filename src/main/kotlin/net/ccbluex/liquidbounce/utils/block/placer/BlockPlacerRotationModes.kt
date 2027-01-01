@@ -18,27 +18,24 @@
  */
 package net.ccbluex.liquidbounce.utils.block.placer
 
-import net.ccbluex.liquidbounce.config.types.nesting.Choice
-import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.utils.aiming.PostRotationExecutor
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsConfigurable
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlock
-import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTarget
-import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
+import net.ccbluex.liquidbounce.utils.network.MovePacketType
+import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
-import net.minecraft.world.phys.HitResult
 import kotlin.math.max
 
-abstract class BlockPlacerRotationMode(
+sealed class BlockPlacerRotationMode(
     name: String,
-    private val configurable: ChoiceConfigurable<BlockPlacerRotationMode>,
+    private val modeValueGroup: ModeValueGroup<BlockPlacerRotationMode>,
     val placer: BlockPlacer
-) : Choice(name), MinecraftShortcuts {
+) : Mode(name), MinecraftShortcuts {
 
     val postMove by boolean("PostMove", false)
 
@@ -48,8 +45,8 @@ abstract class BlockPlacerRotationMode(
 
     open fun onTickStart() {}
 
-    override val parent: ChoiceConfigurable<*>
-        get() = configurable
+    override val parent: ModeValueGroup<*>
+        get() = modeValueGroup
 
 }
 
@@ -57,39 +54,30 @@ abstract class BlockPlacerRotationMode(
  * Normal rotations.
  * Only one placement per tick is possible, possible less because rotating takes some time.
  */
-class NormalRotationMode(configurable: ChoiceConfigurable<BlockPlacerRotationMode>, placer: BlockPlacer)
-    : BlockPlacerRotationMode("Normal", configurable, placer) {
+class NormalRotationMode(modeValueGroup: ModeValueGroup<BlockPlacerRotationMode>, placer: BlockPlacer)
+    : BlockPlacerRotationMode("Normal", modeValueGroup, placer) {
 
-    val rotations = tree(RotationsConfigurable(this))
+    private val rotations = tree(RotationsValueGroup(this))
 
     override fun invoke(isSupport: Boolean, pos: BlockPos, placementTarget: BlockPlacementTarget): Boolean {
         val interactedBlockPos = placementTarget.interactedBlockPos
-        RotationManager.setRotationTarget(
-            placementTarget.rotation,
-            considerInventory = !placer.ignoreOpenInventory,
-            configurable = rotations,
-            provider = placer.module,
-            priority = placer.priority,
-            whenReached = RestrictedSingleUseAction({
-                val raytraceResult = raytraceBlock(
-                    max(placer.range, placer.wallRange).toDouble(),
-                    RotationManager.currentRotation ?: return@RestrictedSingleUseAction false,
-                    interactedBlockPos,
-                    interactedBlockPos.getState()!!
-                ) ?: return@RestrictedSingleUseAction false
+        rotations.rotateTo(
+            placementTarget.rotation, placer.priority, considerInventory = !placer.ignoreOpenInventory
+        ) { going ->
+            if (raytraceBlock(max(placer.range, placer.wallRange).toDouble(), going, interactedBlockPos) == null) {
+                return@rotateTo false
+            }
 
-                raytraceResult.type == HitResult.Type.BLOCK && raytraceResult.blockPos == interactedBlockPos
-            }, {
-                PostRotationExecutor.addTask(placer.module, postMove, priority = true) {
-                    if (placer.ticksToWait > 0) {
-                        return@addTask
-                    }
-
-                    placer.doPlacement(isSupport, pos, placementTarget)
-                    placer.ranAction = true
+            PostRotationExecutor.addTask(placer.parent, postMove, priority = true) {
+                if (placer.ticksToWait > 0) {
+                    return@addTask
                 }
-            })
-        )
+
+                placer.doPlacement(isSupport, pos, placementTarget)
+                placer.ranAction = true
+            }
+            true
+        }
 
         return true
     }
@@ -101,8 +89,8 @@ class NormalRotationMode(configurable: ChoiceConfigurable<BlockPlacerRotationMod
 /**
  * No rotations, or just a packet containing the rotation target.
  */
-class NoRotationMode(configurable: ChoiceConfigurable<BlockPlacerRotationMode>, placer: BlockPlacer)
-    : BlockPlacerRotationMode("None", configurable, placer) {
+class NoRotationMode(modeValueGroup: ModeValueGroup<BlockPlacerRotationMode>, placer: BlockPlacer)
+    : BlockPlacerRotationMode("None", modeValueGroup, placer) {
 
     val send by boolean("SendRotationPacket", false)
 
@@ -114,17 +102,13 @@ class NoRotationMode(configurable: ChoiceConfigurable<BlockPlacerRotationMode>, 
     private var placementsDone = 0
 
     override fun invoke(isSupport: Boolean, pos: BlockPos, placementTarget: BlockPlacementTarget): Boolean {
-        PostRotationExecutor.addTask(placer.module, postMove, task = {
+        PostRotationExecutor.addTask(placer.parent, postMove, task = {
             if (placer.ticksToWait > 0) {
                 return@addTask
             }
 
             if (send) {
-                val rotation = placementTarget.rotation.normalize()
-                network.send(
-                    ServerboundMovePlayerPacket.Rot(rotation.yaw, rotation.pitch, player.onGround(),
-                        player.horizontalCollision)
-                )
+                network.send(MovePacketType.LOOK_AND_ON_GROUND.generatePacket(placementTarget.rotation.normalize()))
             }
 
             placer.doPlacement(isSupport, pos, placementTarget)

@@ -18,14 +18,26 @@
  */
 package net.ccbluex.liquidbounce.integration.backend.browser
 
+import net.ccbluex.liquidbounce.features.addon.AddonApi
 import net.ccbluex.liquidbounce.integration.backend.BrowserTexture
+import net.ccbluex.liquidbounce.integration.backend.input.InputListener
 
 /**
  * Browser interface for web content rendering and interaction
  */
+@AddonApi
 interface Browser : AutoCloseable {
 
+    val isInitialized: Boolean
+
+    /**
+     * Whether this browser keeps its cookies and storage to itself, in memory.
+     */
+    val isIncognito: Boolean
+
+    val state: BrowserState
     var viewport: BrowserViewport
+    val inputListener: InputListener? get() = null
     var visible: Boolean
     var priority: Short
 

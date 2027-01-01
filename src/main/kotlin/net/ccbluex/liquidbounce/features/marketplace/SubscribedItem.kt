@@ -19,102 +19,175 @@
 
 package net.ccbluex.liquidbounce.features.marketplace
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import net.ccbluex.liquidbounce.LiquidBounce.logger
-import net.ccbluex.liquidbounce.api.core.HttpClient.download
+import net.ccbluex.liquidbounce.api.core.HttpClient.request
+import net.ccbluex.liquidbounce.api.core.HttpMethod
+import net.ccbluex.liquidbounce.api.core.OkHttpProgressInterceptor
 import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItem
-import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemStatus
 import net.ccbluex.liquidbounce.api.models.marketplace.MarketplaceItemType
 import net.ccbluex.liquidbounce.api.services.marketplace.MarketplaceApi
-import net.ccbluex.liquidbounce.config.ConfigSystem
+import net.ccbluex.liquidbounce.features.addon.AddonApi
+import net.ccbluex.liquidbounce.features.addon.AddonInstaller
 import net.ccbluex.liquidbounce.integration.task.type.ResourceTask
-import net.ccbluex.liquidbounce.mcef.listeners.OkHttpProgressInterceptor
 import net.ccbluex.liquidbounce.utils.io.extractZip
-import net.ccbluex.liquidbounce.utils.kotlin.MinecraftDispatcher
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.io.path.useDirectoryEntries
 
-data class SubscribedItem(val name: String, val id: Int, val type: MarketplaceItemType, var installedRevisionId: Int?) {
+private val itemLocks = ConcurrentHashMap<Int, Mutex>()
 
-    constructor(item: MarketplaceItem) : this(item.name, item.id, item.type, null) {
-        require(item.type.isSubscribable) { "Type ${item.type} is not subscribable" }
+private const val RETIRED_SUFFIX = ".old"
+private val retiredName = Regex("""\.\d+\.old""")
+
+private const val RENAME_ATTEMPTS = 20
+private const val RENAME_RETRY_DELAY_MS = 100L
+
+/**
+ * [revisionDir] or its first subfolder that holds files, e.g. `items/265/1713/dist`.
+ */
+private fun findContentFolder(revisionDir: File): File? {
+    val path = revisionDir.toPath()
+
+    fun Path.containsFile(): Boolean =
+        Files.isDirectory(this) &&
+            this.useDirectoryEntries {
+                it.any(Files::isRegularFile)
+            }
+
+    if (path.containsFile()) {
+        return revisionDir
     }
+
+    return path.useDirectoryEntries { it.firstOrNull { path -> path.containsFile() } }?.toFile()
+}
+
+// Windows refuses to rename a directory while a virus scanner still reads a jar just extracted into it.
+private suspend fun File.rename(target: File) {
+    var attempts = 1
+    while (!renameTo(target)) {
+        check(attempts++ < RENAME_ATTEMPTS) { "Failed to rename $name to ${target.name}" }
+        delay(RENAME_RETRY_DELAY_MS)
+    }
+}
+
+@AddonApi
+@Suppress("TooManyFunctions")
+data class SubscribedItem(val name: String, val id: Int, val type: MarketplaceItemType) {
+
+    constructor(item: MarketplaceItem) : this(item.name, item.id, item.type) {
+        require(item.type.isSubscribable) { "Type ${item.type} is not subscribable" }
+        author = item.owner.nickname
+    }
+
+    /**
+     * Tells apart subscriptions that share a name. Unknown for ones saved before it was kept, until
+     * [MarketplaceManager.updateMissingAuthors] looks it up.
+     */
+    internal var author: String? = null
 
     val itemDir
         get() = MarketplaceManager.marketplaceRoot.resolve("items/$id")
 
-    /**
-     * Get the installation folder of the item.
-     *
-     * Walks down the revision folder until it finds a file,
-     * which returns the parent folder of that file,
-     * as the installation folder.
-     *
-     * This ensures instead of e.g., /marketplace/items/265/1713, it returns /marketplace/items/265/1713/dist
-     */
-    fun getInstallationFolder(): File? {
-        val installedRevisionId = installedRevisionId ?: return null
-        val folder = itemDir.resolve(installedRevisionId.toString())
-        if (!folder.exists() || !folder.isDirectory) {
-            return null
-        }
-
-        fun File.containsFile(): Boolean {
-            return this.isDirectory && !this.listFiles(File::isFile).isNullOrEmpty()
-        }
-
-        if (folder.containsFile()) {
-            return folder
-        }
-
-        // Return null if no files found at folder or one level below
-        return folder.listFiles(File::isDirectory)?.firstOrNull { subFolder ->
-            subFolder.containsFile()
-        }
-    }
-
-    suspend fun checkUpdate(): Int? {
-        val newestRevisionId = getNewestRevisionId()
-        if (installedRevisionId == newestRevisionId) {
-            return null
-        }
-        return newestRevisionId
-    }
+    val installedRevisionId: Int?
+        get() = installedRevisionDir?.name?.toInt()
 
     /**
-     * Check if the item has an update available.
-     *
-     * This depends on what item revision is being returned
-     * by the Marketplace API as first item. We do not
-     * use versioning here, therefore it could also work as downgrade.
+     * Installing leaves exactly one numeric directory; anything in the making is named otherwise.
      */
-    suspend fun getNewestRevisionId(): Int? {
-        val item = MarketplaceApi.getMarketplaceItem(id)
+    internal val installedRevisionDir: File?
+        get() = revisionDirs.maxByOrNull { it.name.toInt() }
 
-        // If the [item] is not active, we don't want to update it.
-        if (item.status != MarketplaceItemStatus.ACTIVE) {
-            return null
+    private val revisionDirs: List<File>
+        get() = itemDir.listFiles { file: File -> file.isDirectory && file.name.toIntOrNull() != null }
+            ?.asList().orEmpty()
+
+    private val lock
+        get() = itemLocks.computeIfAbsent(id) { Mutex() }
+
+    fun getInstallationFolder(): File? = installedRevisionDir?.let(::findContentFolder)
+
+    suspend fun checkUpdate(): Int? = getNewestRevisionId()
+
+    /**
+     * The revision to install, when it is not the installed one: the newest one, or for an add-on
+     * the newest one the marketplace offers for this game. That can be older than the installed one.
+     */
+    suspend fun getNewestRevisionId(): Int? = locked { findPendingRevisionId() }
+
+    private suspend fun findPendingRevisionId(): Int? =
+        (findCompatibleRevision() as? RevisionResult.Compatible)?.revision?.id?.takeIf { it != installedRevisionId }
+
+    /**
+     * Does not wait for a running install of this item; `false` until that is done.
+     */
+    internal suspend fun hasUpdate(): Boolean {
+        if (!lock.tryLock()) {
+            return false
         }
 
-        // Get the newest revision of the item.
-        val revisions = MarketplaceApi.getMarketplaceItemRevisions(id, 1, 1)
-        if (revisions.items.isEmpty()) {
-            return null
-        }
-
-        val newestRevisionId = revisions.items[0].id
-
-        val installedRevisionId = installedRevisionId ?: return newestRevisionId
-        return if (installedRevisionId != newestRevisionId) {
-            newestRevisionId
-        } else {
-            null
+        return try {
+            findPendingRevisionId() != null
+        } finally {
+            lock.unlock()
         }
     }
 
     suspend fun install(revisionId: Int, subTask: ResourceTask? = null) {
-        // The revision is already installed, no need to install it again.
-        if (revisionId == installedRevisionId) {
+        locked {
+            if (unpack(revisionId, subTask)) {
+                reload()
+            }
+        }
+    }
+
+    internal suspend fun <T> locked(block: suspend () -> T): T = lock.withLock {
+        restoreRetired()
+        block()
+    }
+
+    /**
+     * An install that stopped between retiring the old revision and placing the new one leaves no
+     * numeric directory, and the retired one whole.
+     */
+    internal fun restoreRetired() {
+        if (revisionDirs.isNotEmpty()) {
             return
+        }
+
+        val retired = itemDir.listFiles { file: File -> file.isDirectory && retiredName.matches(file.name) }
+            ?.singleOrNull() ?: return
+        retired.renameTo(itemDir.resolve(retired.name.removePrefix(".").removeSuffix(RETIRED_SUFFIX)))
+    }
+
+    /**
+     * Makes [revisionId] the only installed revision, `false` when it already is. Callers hold [locked].
+     */
+    internal suspend fun unpack(revisionId: Int, subTask: ResourceTask? = null): Boolean {
+        if (revisionId == installedRevisionId) {
+            return false
+        }
+
+        activateRevision(downloadRevision(revisionId, subTask), revisionId)
+        if (type == MarketplaceItemType.ADDON) {
+            AddonInstaller.unpacked(this, revisionId)
+        }
+        return true
+    }
+
+    /**
+     * Downloads and unpacks [revisionId] next to the installed revision, where nothing takes it for
+     * installed. Callers hold [locked].
+     */
+    private suspend fun downloadRevision(revisionId: Int, subTask: ResourceTask?): File {
+        val unpacked = itemDir.resolve(".$revisionId")
+        if (unpacked.isDirectory) {
+            return unpacked
         }
 
         check(itemDir.exists() && !itemDir.isFile || itemDir.mkdirs()) {
@@ -122,49 +195,62 @@ data class SubscribedItem(val name: String, val id: Int, val type: MarketplaceIt
             "Failed to create item root directory"
         }
 
-        val revisionUrl = MarketplaceApi.downloadRevision(id, revisionId)
-        val revisionArchiveFile = itemDir.resolve("$id.zip")
-        check(!revisionArchiveFile.exists() || revisionArchiveFile.delete()) {
-            "Failed to delete existing revision file"
-        }
+        val part = itemDir.resolve(".$revisionId.part")
+        val progress = subTask?.let { OkHttpProgressInterceptor.ProgressListener(it::update) }
 
-        val revisionDir = itemDir.resolve(revisionId.toString())
-        val previousRevisionDir = installedRevisionId?.let { itemDir.resolve(it.toString()) }
-
-        try {
-            val taskProgressUpdater = subTask?.let { subTask ->
-                OkHttpProgressInterceptor.ProgressListener { bytesRead, contentLength, _ ->
-                    subTask.update(bytesRead, contentLength)
-                }
+        withContext(Dispatchers.IO) {
+            try {
+                part.deleteRecursively()
+                // TODO: Check checksum
+                request(MarketplaceApi.downloadRevision(id, revisionId), HttpMethod.GET, progressListener = progress)
+                    .use { response -> extractZip(response.body.byteStream(), part) }
+                part.rename(unpacked)
+            } finally {
+                part.deleteRecursively()
             }
-
-            download(revisionUrl, revisionArchiveFile, progressListener = taskProgressUpdater)
-            // TODO: Check checksum
-            extractZip(revisionArchiveFile, revisionDir)
-
-            installedRevisionId = revisionId
-            ConfigSystem.store(MarketplaceManager)
-        } catch (exception: Exception) {
-            if (revisionDir.exists()) {
-                revisionDir.deleteRecursively()
-            }
-
-            throw exception
-        } finally {
-            revisionArchiveFile.delete()
         }
 
+        return unpacked
+    }
+
+    /**
+     * Old revisions are renamed away before they are deleted, since a half-deleted one would still
+     * count as installed. They go back when the new one cannot take their place.
+     */
+    private suspend fun activateRevision(unpacked: File, revisionId: Int) {
+        val retired = mutableListOf<Pair<File, File>>()
         try {
-            previousRevisionDir?.deleteRecursively()
-        } catch (exception: Exception) {
-            logger.warn("Failed to delete previous revision directory", exception)
+            for (dir in revisionDirs) {
+                val old = itemDir.resolve(".${dir.name}$RETIRED_SUFFIX")
+                old.deleteRecursively()
+                dir.rename(old)
+                retired += dir to old
+            }
+            unpacked.rename(itemDir.resolve(revisionId.toString()))
+        } catch (e: Exception) {
+            retired.forEach { (dir, old) -> old.renameTo(dir) }
+            throw e
         }
 
-        // Reload the item type's manager on the render thread.
-        withContext(MinecraftDispatcher) {
+        itemDir.listFiles { file: File -> file.name.startsWith('.') }?.forEach { it.deleteRecursively() }
+    }
+
+    /**
+     * Type managers reload on the render thread; callers include Ktor workers.
+     */
+    internal suspend fun reload() {
+        withContext(Dispatchers.Main) {
             type.reload()
         }
     }
 
+    internal fun getAddonJar(revisionDir: File): File {
+        val folder = findContentFolder(revisionDir) ?: error("Add-on $id has no files in $revisionDir")
+        val jars = folder.listFiles { file: File -> file.isFile && file.extension == "jar" }.orEmpty()
+        check(jars.size == 1) {
+            "Add-on revision must be an archive containing exactly one jar, found ${jars.size} in $folder"
+        }
+        return jars.single()
+    }
 
 }

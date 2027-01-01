@@ -19,4 +19,7 @@
 
 package net.ccbluex.liquidbounce.features.misc
 
-interface DebuggedOwner
+interface DebuggedOwner {
+    val debugName: String
+        get() = javaClass.simpleName.ifEmpty { javaClass.name.substringAfterLast('.') }
+}

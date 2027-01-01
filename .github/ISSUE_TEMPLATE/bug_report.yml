@@ -8,13 +8,25 @@ body:
       value: |
         🧐 **Guidelines:**
         
-        - Search through [existing issues](https://github.com/CCBlueX/LiquidBounce/issues?q=is%3Aopen+is%3Aissue) first to ensure that this bug has not been reported before.
         - Write a descriptive title for your issue. Avoid generic or vague titles such as "Something's not working" or "A couple of problems".
         - Keep your issue focused on one single problem. If you have multiple bug reports, please create separate issues for each of them.
         - Provide as much context as possible in the details section. Include screenshots, screen recordings, links, references, or anything else you may consider relevant.
-        - Do not submit meaningless content (such as spam, duplicate information, etc.). Such issues will not be accepted, and severe cases may result in restricted commenting privileges on the repository due to spam.
+        
+        ⚠️ **Warning:**
+        - Issues without a concrete description will be closed.
+        - Meaningless spam issues will be locked.
+
+  - type: checkboxes
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I have searched through existing issues and confirmed this bug has not been reported yet.
+          required: true
+        - label: I have reproduced this on the latest development build.
+          required: true
 
   - type: dropdown
+    id: branch
     attributes:
       label: LiquidBounce Branch
       description: Which edition of LiquidBounce does this bug affect?
@@ -26,14 +38,16 @@ body:
       required: true
 
   - type: input
+    id: version
     attributes:
       label: LiquidBounce Build/Version
       description: Which version of LiquidBounce does this bug affect?
-      placeholder: e.g. 0.35.0
+      placeholder: e.g. 0.36.0
     validations:
       required: true
 
   - type: dropdown
+    id: os
     attributes:
       label: Operating System
       description: On which OS is LiquidBounce running?
@@ -50,14 +64,16 @@ body:
       required: true
 
   - type: input
+    id: minecraft
     attributes:
       label: Minecraft Version
       description: Which Minecraft-Version and protocol version does this bug affect?
-      placeholder: e.g. 1.21.11 + 1.8.9 protocol
+      placeholder: e.g. 26.1 + 1.8 protocol
     validations:
       required: true
 
   - type: textarea
+    id: description
     attributes:
       label: Describe the bug
       description: Clear and thorough explanation of the bug.
@@ -78,6 +94,7 @@ body:
       required: true
 
   - type: textarea
+    id: log
     attributes:
       label: Client Log
       description: Please copy and paste any relevant log output. This will be automatically formatted into code, so no need for backticks.

@@ -16,13 +16,15 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
+
 package net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.items
 
 import net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.ItemCategory
+import net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.ItemSubtype
 import net.ccbluex.liquidbounce.features.module.modules.player.invcleaner.ItemType
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
 import net.ccbluex.liquidbounce.utils.item.EnchantmentValueEstimator
-import net.ccbluex.liquidbounce.utils.item.asItemFacetComparator
+import net.ccbluex.liquidbounce.utils.item.asHolderComparator
 import net.ccbluex.liquidbounce.utils.item.isAxe
 import net.ccbluex.liquidbounce.utils.item.isHoe
 import net.ccbluex.liquidbounce.utils.item.isPickaxe
@@ -30,6 +32,8 @@ import net.ccbluex.liquidbounce.utils.item.isShovel
 import net.ccbluex.liquidbounce.utils.item.toolComponent
 import net.ccbluex.liquidbounce.utils.sorting.ComparatorChain
 import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.ToolMaterial
+import net.minecraft.world.item.component.Tool
 import net.minecraft.world.item.enchantment.Enchantments
 
 class MiningToolItemFacet(itemSlot: ItemSlot) : ItemFacet(itemSlot) {
@@ -47,8 +51,8 @@ class MiningToolItemFacet(itemSlot: ItemSlot) : ItemFacet(itemSlot) {
             )
         private val COMPARATOR =
             /**
-             * @see net.minecraft.item.ToolMaterial.applyToolSettings
-             * @see net.minecraft.component.type.ToolComponent.Rule.ofAlwaysDropping
+             * @see ToolMaterial.applyToolProperties
+             * @see Tool.Rule.minesAndDrops
              */
             ComparatorChain<MiningToolItemFacet>(
                 compareBy {
@@ -57,10 +61,9 @@ class MiningToolItemFacet(itemSlot: ItemSlot) : ItemFacet(itemSlot) {
                         rule.correctForDrops.orElse(false)
                     }?.speed?.orElse(null) ?: toolComponent.defaultMiningSpeed
                 },
-                VALUE_ESTIMATOR.asItemFacetComparator(),
+                VALUE_ESTIMATOR.asHolderComparator(),
                 PREFER_BETTER_DURABILITY,
-                PREFER_ITEMS_IN_HOTBAR,
-                STABILIZE_COMPARISON,
+                DEFAULT_TIE_BREAK,
             )
 
         // TODO: compare multi tool item
@@ -76,7 +79,7 @@ class MiningToolItemFacet(itemSlot: ItemSlot) : ItemFacet(itemSlot) {
             }
     }
 
-    override val category = ItemCategory(ItemType.TOOL, this.itemStack.miningToolType)
+    override val category = ItemCategory(ItemType.TOOL, ItemSubtype.ToolTypes(this.itemStack.miningToolType))
 
     override fun compareTo(other: ItemFacet): Int {
         return COMPARATOR.compare(this, other as MiningToolItemFacet)
